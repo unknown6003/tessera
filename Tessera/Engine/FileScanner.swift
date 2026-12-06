@@ -539,7 +539,7 @@ struct FileScanner: Sendable {
         /// only publish the tree when this is zero, otherwise SwiftUI could receive
         /// a tree while a late worker is mutating it.
         private var commitsInProgress = 0
-        private var seenInodes = Set<DevIno>()
+        private var seenInodes = Set<UInt64>()
         private var progress: ScanProgress
 
         // Watchdog stall detection (guarded by `cond`).
@@ -608,9 +608,7 @@ struct FileScanner: Sendable {
 
             startWatchdog()
             for _ in 0 ..< workerCount {
-                // Utility QoS lets AppKit's main-thread resize/hover/scroll work
-                // preempt the sustained disk scan.
-                DispatchQueue.global(qos: .utility).async { [weak self] in
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     self?.workerLoop()
                 }
             }
@@ -707,16 +705,18 @@ struct FileScanner: Sendable {
 
             // Hard-link dedup against the shared set (under the lock).
             for candidate in flushed.hardlinks {
-                let key = DevIno(device: candidate.device, inode: candidate.inode)
+                let key = (UInt64(candidate.device & 0xFFFF) << 48) | (candidate.inode & 0x0000_FFFF_FFFF_FFFF)
                 if !seenInodes.insert(key).inserted {
                     progress.bytesFound -= arena.size(at: candidate.nodeIndex)
                     arena.overrideSize(at: candidate.nodeIndex, 0)
                 }
             }
 
-            // Wake workers: either there is fresh work, or the tree just completed.
-            if !flushed.subdirs.isEmpty || pending == 0 {
+            // Wake workers: signal one when a single subdir was added, broadcast on fan-out or completion.
+            if pending == 0 || flushed.subdirs.count > 1 {
                 cond.broadcast()
+            } else if flushed.subdirs.count == 1 {
+                cond.signal()
             }
 
             // Throttled progress emission — hand the snapshot back to the caller,

@@ -41,9 +41,9 @@ private let packageExtensions: Set<String> = [
 final class BulkScratch {
     /// Initial per-worker entry buffer capacity; `br_scan_directory_all` grows
     /// dynamically on heap only for rare directories with more entries.
-    static let entryCapacity = 2048
-    /// Kernel listing buffer for getattrlistbulk. 128 KB fits ~1500+ entries per syscall.
-    static let readBufferBytes = 128 * 1024
+    static let entryCapacity = 1024
+    /// Kernel listing buffer for getattrlistbulk. 64 KB fits ~750+ entries per syscall.
+    static let readBufferBytes = 64 * 1024
 
     let entryBuffer: UnsafeMutableBufferPointer<BREntry>
     let readBuffer: UnsafeMutableRawPointer
@@ -185,13 +185,13 @@ enum BulkDirScanner {
     /// pool: the deadline path blocks the calling thread while it waits.
     static func workerEntries(atPath path: String, scratch: BulkScratch) -> [EntryInfo]? {
         if seamsActive {
-            let timeout = _timeoutSecondsOverride ?? (isHangProne(path) ? 2 : 5)
+            let timeout = _timeoutSecondsOverride ?? (isHangProne(path) ? 1 : 5)
             return entriesWithDeadline(atPath: path, timeoutSeconds: timeout)
         }
         if isHangProne(path) {
             // Cloud/FileProvider dir: run on a sacrificial thread with its own
             // pooled buffers.
-            return entriesWithDeadline(atPath: path, timeoutSeconds: 2)
+            return entriesWithDeadline(atPath: path, timeoutSeconds: 1)
         }
         return entries(atPath: path, scratch: scratch)
     }
@@ -207,7 +207,7 @@ enum BulkDirScanner {
     static func entriesWithDeadline(atPath path: String, timeoutSeconds: Double) -> [EntryInfo]? {
         let sem = DispatchSemaphore(value: 0)
         let box = ResultBox()
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             box.value = ScratchPool.withScratch { entries(atPath: path, scratch: $0) }
             sem.signal()
         }

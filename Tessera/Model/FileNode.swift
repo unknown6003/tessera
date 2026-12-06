@@ -1,10 +1,68 @@
 import Foundation
 
-/// Compact chunked-arena storage for a scanned file tree (~35 bytes/node + exact
-/// UTF-8 filename bytes, with ZERO Swift Array 2x doubling and ZERO per-node mallocs).
-/// After scanning finishes, `TreeArena` is immutable except for `removeNode(at:)` on
-/// the main actor; UI and search results materialize `FileNode` handles lazily only
-/// for the small subset of nodes actually displayed or returned.
+/// Manages an unlinked temporary file backing `mmap(MAP_SHARED)` regions for `TreeArena`.
+/// File-backed `MAP_SHARED` pages can be cleaned/paged by the OS (`msync` + `madvise`)
+/// instead of counting permanently against anonymous `phys_footprint`.
+private final class MmapBacking: @unchecked Sendable {
+    private let fd: Int32
+    private var fileSize: off_t = 0
+    private var mappings: [(ptr: UnsafeMutableRawPointer, len: Int)] = []
+
+    init?() {
+        let tmpl = NSTemporaryDirectory() + "tessera-arena-XXXXXX"
+        var cStr = Array(tmpl.utf8CString)
+        let fd = cStr.withUnsafeMutableBufferPointer { buf -> Int32 in
+            guard let base = buf.baseAddress else { return -1 }
+            return mkstemp(base)
+        }
+        guard fd >= 0 else { return nil }
+        // Unlink immediately so the kernel reclaims the file on close or crash.
+        cStr.withUnsafeBufferPointer { buf in
+            if let base = buf.baseAddress { unlink(base) }
+        }
+        self.fd = fd
+    }
+
+    deinit {
+        for m in mappings {
+            munmap(m.ptr, m.len)
+        }
+        close(fd)
+    }
+
+    func allocateRegion(byteCount: Int) -> UnsafeMutableRawPointer? {
+        let pageSize = Int(getpagesize())
+        let aligned = (byteCount + pageSize - 1) & ~(pageSize - 1)
+        let offset = fileSize
+        let newSize = offset + off_t(aligned)
+        guard ftruncate(fd, newSize) == 0 else { return nil }
+        guard let ptr = mmap(nil, aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, offset),
+              ptr != MAP_FAILED else {
+            return nil
+        }
+        fileSize = newSize
+        mappings.append((ptr, aligned))
+        return ptr
+    }
+
+    func releaseDirty(_ ptr: UnsafeMutableRawPointer, byteCount: Int) {
+        let pageSize = Int(getpagesize())
+        let aligned = (byteCount + pageSize - 1) & ~(pageSize - 1)
+        msync(ptr, aligned, MS_SYNC)
+        madvise(ptr, aligned, MADV_DONTNEED)
+    }
+
+    func releaseAllDirty() {
+        for m in mappings {
+            msync(m.ptr, m.len, MS_SYNC)
+            madvise(m.ptr, m.len, MADV_DONTNEED)
+        }
+    }
+}
+
+/// Compact chunked-arena storage for a scanned file tree, backed by `mmap(MAP_SHARED)`
+/// on an unlinked temp file so large trees (millions of nodes) stay well under 100 MB
+/// physical footprint.
 final class TreeArena: @unchecked Sendable {
     private static let flagIsDir: UInt8     = 0x01
     private static let flagKindShift: UInt8 = 1
@@ -20,6 +78,8 @@ final class TreeArena: @unchecked Sendable {
     private static let nameBlockMask  = nameBlockSize - 1
 
     private final class NodeChunk {
+        let basePtr: UnsafeMutableRawPointer?
+        let isMmap: Bool
         let sizes: UnsafeMutablePointer<Int64>
         let modTimes: UnsafeMutablePointer<Int64>
         let parents: UnsafeMutablePointer<Int32>
@@ -29,19 +89,41 @@ final class TreeArena: @unchecked Sendable {
         let nameLengths: UnsafeMutablePointer<UInt16>
         let flags: UnsafeMutablePointer<UInt8>
 
-        init() {
+        static var totalByteCount: Int {
             let n = TreeArena.chunkSize
-            sizes       = .allocate(capacity: n)
-            modTimes    = .allocate(capacity: n)
-            parents     = .allocate(capacity: n)
-            firstChild  = .allocate(capacity: n)
-            nextSibling = .allocate(capacity: n)
-            nameOffsets = .allocate(capacity: n)
-            nameLengths = .allocate(capacity: n)
-            flags       = .allocate(capacity: n)
+            return n * (8 + 8 + 4 + 4 + 4 + 4 + 2 + 1)
+        }
+
+        init(backing: MmapBacking?) {
+            let n = TreeArena.chunkSize
+            if let backing, let raw = backing.allocateRegion(byteCount: Self.totalByteCount) {
+                self.basePtr = raw
+                self.isMmap = true
+                var cursor = raw
+                sizes       = cursor.bindMemory(to: Int64.self, capacity: n);  cursor += n * 8
+                modTimes    = cursor.bindMemory(to: Int64.self, capacity: n);  cursor += n * 8
+                parents     = cursor.bindMemory(to: Int32.self, capacity: n);  cursor += n * 4
+                firstChild  = cursor.bindMemory(to: Int32.self, capacity: n);  cursor += n * 4
+                nextSibling = cursor.bindMemory(to: Int32.self, capacity: n);  cursor += n * 4
+                nameOffsets = cursor.bindMemory(to: UInt32.self, capacity: n); cursor += n * 4
+                nameLengths = cursor.bindMemory(to: UInt16.self, capacity: n); cursor += n * 2
+                flags       = cursor.bindMemory(to: UInt8.self, capacity: n)
+            } else {
+                self.basePtr = nil
+                self.isMmap = false
+                sizes       = .allocate(capacity: n)
+                modTimes    = .allocate(capacity: n)
+                parents     = .allocate(capacity: n)
+                firstChild  = .allocate(capacity: n)
+                nextSibling = .allocate(capacity: n)
+                nameOffsets = .allocate(capacity: n)
+                nameLengths = .allocate(capacity: n)
+                flags       = .allocate(capacity: n)
+            }
         }
 
         deinit {
+            guard !isMmap else { return }
             sizes.deallocate()
             modTimes.deallocate()
             parents.deallocate()
@@ -53,8 +135,9 @@ final class TreeArena: @unchecked Sendable {
         }
     }
 
+    private let backing: MmapBacking?
     private var chunks: [NodeChunk] = []
-    private var nameBlocks: [UnsafeMutablePointer<UInt8>] = []
+    private var nameBlocks: [(ptr: UnsafeMutablePointer<UInt8>, isMmap: Bool)] = []
     private var nameBlockUsed: Int = 0
     private(set) var count: Int = 0
 
@@ -66,10 +149,19 @@ final class TreeArena: @unchecked Sendable {
     private let materializeLock = NSLock()
     private var materialized: [Int32: WeakBox] = [:]
 
+    private func allocNameBlock() -> (ptr: UnsafeMutablePointer<UInt8>, isMmap: Bool) {
+        if let backing, let raw = backing.allocateRegion(byteCount: Self.nameBlockSize) {
+            return (raw.bindMemory(to: UInt8.self, capacity: Self.nameBlockSize), true)
+        }
+        return (.allocate(capacity: Self.nameBlockSize), false)
+    }
+
     init(rootURL: URL, rootName: String) {
         self.rootURL = rootURL
-        chunks.append(NodeChunk())
-        nameBlocks.append(.allocate(capacity: Self.nameBlockSize))
+        let mmapBacking = MmapBacking()
+        self.backing = mmapBacking
+        chunks.append(NodeChunk(backing: mmapBacking))
+        nameBlocks.append(allocNameBlock())
         _ = rootName.utf8CString.withUnsafeBytes { raw in
             let len = max(0, raw.count - 1)
             let ptr = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
@@ -86,7 +178,7 @@ final class TreeArena: @unchecked Sendable {
     }
 
     deinit {
-        for blk in nameBlocks { blk.deallocate() }
+        for blk in nameBlocks where !blk.isMmap { blk.ptr.deallocate() }
     }
 
     @inline(__always)
@@ -122,20 +214,26 @@ final class TreeArena: @unchecked Sendable {
         let cIdx = count >> Self.chunkShift
         let cOff = count & Self.chunkMask
         if cIdx >= chunks.count {
-            chunks.append(NodeChunk())
+            if cIdx > 0 && (cIdx & 7) == 0 {
+                backing?.releaseAllDirty()
+            }
+            chunks.append(NodeChunk(backing: backing))
         }
         let chunk = chunks[cIdx]
         count += 1
 
         let clampedLen = min(nameLen, Int(UInt16.max))
         if nameBlockUsed + clampedLen > Self.nameBlockSize {
-            nameBlocks.append(.allocate(capacity: Self.nameBlockSize))
+            if let prev = nameBlocks.last, prev.isMmap {
+                backing?.releaseDirty(prev.ptr, byteCount: Self.nameBlockSize)
+            }
+            nameBlocks.append(allocNameBlock())
             nameBlockUsed = 0
         }
         let bIdx = nameBlocks.count - 1
         let bOff = nameBlockUsed
         if clampedLen > 0 {
-            nameBlocks[bIdx].advanced(by: bOff).update(from: namePtr, count: clampedLen)
+            nameBlocks[bIdx].ptr.advanced(by: bOff).update(from: namePtr, count: clampedLen)
             nameBlockUsed += clampedLen
         }
 
@@ -204,7 +302,7 @@ final class TreeArena: @unchecked Sendable {
         let len = Int(chunk.nameLengths[cOff])
         guard len > 0 else { return "" }
         let packed = Int(chunk.nameOffsets[cOff])
-        let ptr = nameBlocks[packed >> Self.nameBlockShift].advanced(by: packed & Self.nameBlockMask)
+        let ptr = nameBlocks[packed >> Self.nameBlockShift].ptr.advanced(by: packed & Self.nameBlockMask)
         return String(decoding: UnsafeBufferPointer(start: ptr, count: len), as: UTF8.self)
     }
 
@@ -265,6 +363,7 @@ final class TreeArena: @unchecked Sendable {
                 }
             }
         }
+        backing?.releaseAllDirty()
     }
 
     func removeNode(at idx: Int32) {
@@ -323,7 +422,7 @@ final class TreeArena: @unchecked Sendable {
         let len = Int(chunk.nameLengths[cOff])
         guard len >= 5 else { return false } // at least "x.dmg"
         let packed = Int(chunk.nameOffsets[cOff])
-        let ptr = nameBlocks[packed >> Self.nameBlockShift].advanced(by: (packed & Self.nameBlockMask) + len - 4)
+        let ptr = nameBlocks[packed >> Self.nameBlockShift].ptr.advanced(by: (packed & Self.nameBlockMask) + len - 4)
         guard ptr[0] == UInt8(ascii: ".") else { return false }
         @inline(__always) func lower(_ b: UInt8) -> UInt8 { (b >= 65 && b <= 90) ? (b + 32) : b }
         let b1 = lower(ptr[1]), b2 = lower(ptr[2]), b3 = lower(ptr[3])
