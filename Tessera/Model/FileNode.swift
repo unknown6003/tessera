@@ -1,4 +1,5 @@
 import Foundation
+import CoreServices
 
 /// Manages an unlinked temporary file backing `mmap(MAP_SHARED)` regions for `TreeArena`.
 /// File-backed `MAP_SHARED` pages can be cleaned/paged by the OS (`msync` + `madvise`)
@@ -196,17 +197,64 @@ final class TreeArena: @unchecked Sendable {
         }
     }
 
-    private static let cacheMagic: UInt64 = 0x5445535345524132 // "TESSERA2"
-    private static let cacheVersion: UInt32 = 1
-    private static let headerBytes = 64
+    struct HardlinkRecord: Sendable {
+        var nodeIdx: Int32
+        var devIno: UInt64
+        var rawSize: Int64
+    }
+
+    private static let cacheMagic: UInt64 = 0x5445535345524133 // "TESSERA3"
+    private static let cacheFooterMagic: UInt64 = 0x454E445445535333 // "ENDTESS3"
+    private static let cacheVersion: UInt32 = 2
+    private static let headerBytes = 96
+
+    static func volumeUUIDBytes(forPath path: String) -> (UInt64, UInt64) {
+        var sb = Darwin.stat()
+        guard Darwin.lstat(path, &sb) == 0,
+              let cfUUID = FSEventsCopyUUIDForDevice(dev_t(sb.st_dev)) else {
+            return (0, 0)
+        }
+        let bytes = CFUUIDGetUUIDBytes(cfUUID)
+        var lo: UInt64 = 0
+        var hi: UInt64 = 0
+        withUnsafeBytes(of: bytes) { raw in
+            lo = raw.load(fromByteOffset: 0, as: UInt64.self)
+            hi = raw.load(fromByteOffset: 8, as: UInt64.self)
+        }
+        return (lo, hi)
+    }
+
+    static func currentFDAGranted() -> UInt32 {
+        Darwin.access("/Library/Application Support/com.apple.TCC/TCC.db", R_OK) == 0 ? 1 : 0
+    }
+
+    private static func fnv1a64(_ ptr: UnsafePointer<UInt8>, count: Int) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        for i in 0 ..< count {
+            h ^= UInt64(ptr[i])
+            h &*= 0x100000001b3
+        }
+        return h
+    }
+
+    private static func pathHash64(_ path: String) -> UInt64 {
+        var s = path
+        return s.withUTF8 { buf in
+            guard let base = buf.baseAddress else { return 0 }
+            return fnv1a64(base, count: buf.count)
+        }
+    }
 
     /// Load a previously persisted `TreeArena` via `mmap(MAP_PRIVATE)` (clean pages
-    /// use 0 dirty footprint; edits copy-on-write).
-    init?(persistedFile url: URL, rootURL: URL, expectedEventID: inout UInt64) {
+    /// use 0 dirty footprint; edits copy-on-write). Validates magic, version,
+    /// rootPath hash, volume UUID, uid, FDA state, header checksum, and footer magic.
+    init?(persistedFile url: URL, rootURL: URL,
+          expectedEventID: inout UInt64,
+          hardlinksOut: inout [HardlinkRecord]) {
         let fd = open(url.path, O_RDONLY)
         guard fd >= 0 else { return nil }
         var st = Darwin.stat()
-        guard fstat(fd, &st) == 0, st.st_size >= off_t(Self.headerBytes) else {
+        guard fstat(fd, &st) == 0, st.st_size >= off_t(Self.headerBytes + 8) else {
             close(fd); return nil
         }
         let fileLen = Int(st.st_size)
@@ -216,20 +264,43 @@ final class TreeArena: @unchecked Sendable {
         }
         close(fd)
 
-        let magic = raw.load(fromByteOffset: 0, as: UInt64.self)
-        let version = raw.load(fromByteOffset: 8, as: UInt32.self)
-        let nodeCount = Int(raw.load(fromByteOffset: 12, as: Int32.self))
-        let chunkCount = Int(raw.load(fromByteOffset: 16, as: Int32.self))
-        let blockCount = Int(raw.load(fromByteOffset: 20, as: Int32.self))
-        let blockUsed = Int(raw.load(fromByteOffset: 24, as: Int32.self))
-        let savedEventID = raw.load(fromByteOffset: 32, as: UInt64.self)
+        let magic         = raw.load(fromByteOffset: 0, as: UInt64.self)
+        let version       = raw.load(fromByteOffset: 8, as: UInt32.self)
+        let nodeCount     = Int(raw.load(fromByteOffset: 12, as: Int32.self))
+        let chunkCount    = Int(raw.load(fromByteOffset: 16, as: Int32.self))
+        let blockCount    = Int(raw.load(fromByteOffset: 20, as: Int32.self))
+        let blockUsed     = Int(raw.load(fromByteOffset: 24, as: Int32.self))
+        let uid           = raw.load(fromByteOffset: 28, as: UInt32.self)
+        let savedEventID  = raw.load(fromByteOffset: 32, as: UInt64.self)
+        let uuidLo        = raw.load(fromByteOffset: 40, as: UInt64.self)
+        let uuidHi        = raw.load(fromByteOffset: 48, as: UInt64.self)
+        let rootHash      = raw.load(fromByteOffset: 56, as: UInt64.self)
+        let fdaFlag       = raw.load(fromByteOffset: 64, as: UInt32.self)
+        let hlCount       = Int(raw.load(fromByteOffset: 68, as: Int32.self))
+        let savedChecksum = raw.load(fromByteOffset: 72, as: UInt64.self)
 
+        let computedChecksum = Self.fnv1a64(raw.assumingMemoryBound(to: UInt8.self), count: 72)
+        let (curLo, curHi) = Self.volumeUUIDBytes(forPath: rootURL.path)
+        let curRootHash = Self.pathHash64(rootURL.path)
+        let curFDA = Self.currentFDAGranted()
+
+        let hlBytes = hlCount * MemoryLayout<HardlinkRecord>.stride
         let expectedLen = Self.headerBytes
             + chunkCount * NodeChunk.totalByteCount
             + blockCount * Self.nameBlockSize
+            + hlBytes
+            + 8 // footerMagic
+
         guard magic == Self.cacheMagic, version == Self.cacheVersion,
-              nodeCount > 0, chunkCount > 0, blockCount > 0,
-              fileLen == expectedLen else {
+              savedChecksum == computedChecksum,
+              uid == getuid(),
+              fdaFlag == curFDA,
+              rootHash == curRootHash,
+              uuidLo == curLo, uuidHi == curHi,
+              (uuidLo != 0 || uuidHi != 0),
+              nodeCount > 0, chunkCount > 0, blockCount > 0, hlCount >= 0,
+              fileLen == expectedLen,
+              raw.load(fromByteOffset: fileLen - 8, as: UInt64.self) == Self.cacheFooterMagic else {
             munmap(raw, fileLen)
             return nil
         }
@@ -262,14 +333,24 @@ final class TreeArena: @unchecked Sendable {
             nameBlocks.append((cursor.bindMemory(to: UInt8.self, capacity: Self.nameBlockSize), true))
             cursor += Self.nameBlockSize
         }
+        if hlCount > 0 {
+            let hlPtr = cursor.bindMemory(to: HardlinkRecord.self, capacity: hlCount)
+            hardlinksOut = Array(UnsafeBufferPointer(start: hlPtr, count: hlCount))
+        } else {
+            hardlinksOut = []
+        }
     }
 
-    func savePersisted(to url: URL, fsEventID: UInt64) {
+    func savePersisted(to url: URL, fsEventID: UInt64, hardlinks: [HardlinkRecord]) {
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let tmp = url.appendingPathExtension("tmp.\(getpid())")
         let fd = open(tmp.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
         guard fd >= 0 else { return }
+
+        let (uuidLo, uuidHi) = Self.volumeUUIDBytes(forPath: rootURL.path)
+        let rootHash = Self.pathHash64(rootURL.path)
+        let fdaFlag = Self.currentFDAGranted()
 
         var header = [UInt8](repeating: 0, count: Self.headerBytes)
         header.withUnsafeMutableBytes { buf in
@@ -279,7 +360,15 @@ final class TreeArena: @unchecked Sendable {
             buf.storeBytes(of: Int32(chunks.count), toByteOffset: 16, as: Int32.self)
             buf.storeBytes(of: Int32(nameBlocks.count), toByteOffset: 20, as: Int32.self)
             buf.storeBytes(of: Int32(nameBlockUsed), toByteOffset: 24, as: Int32.self)
+            buf.storeBytes(of: getuid(), toByteOffset: 28, as: UInt32.self)
             buf.storeBytes(of: fsEventID, toByteOffset: 32, as: UInt64.self)
+            buf.storeBytes(of: uuidLo, toByteOffset: 40, as: UInt64.self)
+            buf.storeBytes(of: uuidHi, toByteOffset: 48, as: UInt64.self)
+            buf.storeBytes(of: rootHash, toByteOffset: 56, as: UInt64.self)
+            buf.storeBytes(of: fdaFlag, toByteOffset: 64, as: UInt32.self)
+            buf.storeBytes(of: Int32(hardlinks.count), toByteOffset: 68, as: Int32.self)
+            let csum = Self.fnv1a64(buf.baseAddress!.assumingMemoryBound(to: UInt8.self), count: 72)
+            buf.storeBytes(of: csum, toByteOffset: 72, as: UInt64.self)
         }
         func writeAll(_ ptr: UnsafeRawPointer, _ len: Int) -> Bool {
             var off = 0
@@ -305,6 +394,15 @@ final class TreeArena: @unchecked Sendable {
         }
         for blk in nameBlocks where ok {
             ok = writeAll(blk.ptr, Self.nameBlockSize)
+        }
+        if ok && !hardlinks.isEmpty {
+            ok = hardlinks.withUnsafeBytes { buf in
+                writeAll(buf.baseAddress!, buf.count)
+            }
+        }
+        if ok {
+            var footer = Self.cacheFooterMagic
+            ok = withUnsafeBytes(of: &footer) { writeAll($0.baseAddress!, 8) }
         }
         close(fd)
         if ok {
@@ -584,6 +682,24 @@ final class TreeArena: @unchecked Sendable {
             }
         }
         backing?.releaseAllDirty()
+    }
+
+    func markNodeDeleted(at idx: Int32) {
+        let i = Int(idx)
+        chunks[i >> Self.chunkShift].flags[i & Self.chunkMask] |= Self.flagDeleted
+    }
+
+    func markSubtreeDeleted(at rootIdx: Int32) {
+        var stack: [Int32] = [rootIdx]
+        while let idx = stack.popLast() {
+            if isDeleted(at: idx) { continue }
+            markNodeDeleted(at: idx)
+            var c = firstChildIdx(at: idx)
+            while c >= 0 {
+                stack.append(c)
+                c = nextSiblingIdx(at: c)
+            }
+        }
     }
 
     func removeNode(at idx: Int32) {

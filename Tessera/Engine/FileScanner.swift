@@ -78,6 +78,9 @@ struct FileScanner: Sendable {
 
     private static let hiddenSpaceThreshold: Int64 = 1 << 30  // 1 GiB
 
+    /// Test-only: allow FSEvents + persisted index for `/tmp` / `/var/folders` test dirs.
+    nonisolated(unsafe) static var _enableIndexForTesting = false
+
     /// Absolute paths never descended into (unless they are the scan root itself).
     private static let skippedPaths: Set<String> = [
         "/Volumes",         // other mounted volumes (incl. network mounts that can block forever)
@@ -556,6 +559,7 @@ struct FileScanner: Sendable {
         /// a tree while a late worker is mutating it.
         private var commitsInProgress = 0
         private var seenInodes = Set<UInt64>()
+        private var hardlinkRecords: [TreeArena.HardlinkRecord] = []
         private var progress: ScanProgress
 
         // Watchdog stall detection (guarded by `cond`).
@@ -751,8 +755,10 @@ struct FileScanner: Sendable {
             // Hard-link dedup against the shared set (under the lock).
             for candidate in flushed.hardlinks {
                 let key = (UInt64(candidate.device & 0xFFFF) << 48) | (candidate.inode & 0x0000_FFFF_FFFF_FFFF)
+                let rawSize = arena.size(at: candidate.nodeIndex)
+                hardlinkRecords.append(TreeArena.HardlinkRecord(nodeIdx: candidate.nodeIndex, devIno: key, rawSize: rawSize))
                 if !seenInodes.insert(key).inserted {
-                    progress.bytesFound -= arena.size(at: candidate.nodeIndex)
+                    progress.bytesFound -= rawSize
                     arena.overrideSize(at: candidate.nodeIndex, 0)
                 }
             }
@@ -801,8 +807,8 @@ struct FileScanner: Sendable {
             // ancestor totals and out of the opaque "Hidden Space" wedge.
             FileScanner.attachCrossMounts(to: rootNode, rootPath: rootNode.url.path)
             rootNode.recomputeDirectorySizes()
-            if let persistURL, arena.count >= 1000, !cancelled {
-                arena.savePersisted(to: persistURL, fsEventID: scanStartEventID)
+            if let persistURL, (arena.count >= 1000 || FileScanner._enableIndexForTesting), !cancelled {
+                arena.savePersisted(to: persistURL, fsEventID: scanStartEventID, hardlinks: hardlinkRecords)
             }
             FileScanner.attachHiddenSpace(to: rootNode, volumeUsed: volumeUsed, isVolumeRoot: isVolumeRoot)
 
@@ -1031,12 +1037,19 @@ struct FileScanner: Sendable {
 
     // MARK: - FSEvents + Persisted mmap Index (warm scans)
 
-    private static func indexFileURL(for rootPath: String) -> URL? {
+    static func hasPersistedIndex(for url: URL) -> Bool {
+        guard let indexURL = indexFileURL(for: url.path) else { return false }
+        return FileManager.default.fileExists(atPath: indexURL.path)
+    }
+
+    static func indexFileURL(for rootPath: String) -> URL? {
         let env = ProcessInfo.processInfo.environment
         if env["SO_NO_INDEX"] == "1" || BulkDirScanner.seamsActive { return nil }
-        if rootPath.hasPrefix("/var/folders") || rootPath.hasPrefix("/private/var/folders")
-            || rootPath.hasPrefix("/tmp") || rootPath.hasPrefix("/private/tmp") {
-            return nil
+        if !_enableIndexForTesting {
+            if rootPath.hasPrefix("/var/folders") || rootPath.hasPrefix("/private/var/folders")
+                || rootPath.hasPrefix("/tmp") || rootPath.hasPrefix("/private/tmp") {
+                return nil
+            }
         }
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
@@ -1048,14 +1061,14 @@ struct FileScanner: Sendable {
 
     private final class FSEventsCollector: @unchecked Sendable {
         let sem = DispatchSemaphore(value: 0)
-        var changedDirs: [String] = []
+        var changedDirs: [(path: String, recursive: Bool)] = []
         var aborted = false
         var done = false
         let rootPath: String
         init(rootPath: String) { self.rootPath = rootPath }
     }
 
-    private static func queryFSEventsChangedDirs(rootPath: String, since eventID: UInt64) -> [String]? {
+    private static func queryFSEventsChangedDirs(rootPath: String, since eventID: UInt64) -> [(path: String, recursive: Bool)]? {
         guard eventID != 0 else { return nil }
         let collector = FSEventsCollector(rootPath: rootPath)
         let retained = Unmanaged.passRetained(collector)
@@ -1080,18 +1093,22 @@ struct FileScanner: Sendable {
                 }
                 if (flags & UInt32(kFSEventStreamEventFlagKernelDropped)) != 0
                     || (flags & UInt32(kFSEventStreamEventFlagUserDropped)) != 0
-                    || (flags & UInt32(kFSEventStreamEventFlagRootChanged)) != 0 {
+                    || (flags & UInt32(kFSEventStreamEventFlagEventIdsWrapped)) != 0
+                    || (flags & UInt32(kFSEventStreamEventFlagRootChanged)) != 0
+                    || (flags & UInt32(kFSEventStreamEventFlagMount)) != 0
+                    || (flags & UInt32(kFSEventStreamEventFlagUnmount)) != 0 {
                     col.aborted = true
                     col.sem.signal()
                     return
                 }
                 if let p = paths[i] as? String {
-                    if (flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs)) != 0 && p == col.rootPath {
+                    let recursive = (flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs)) != 0
+                    if recursive && p == col.rootPath {
                         col.aborted = true
                         col.sem.signal()
                         return
                     }
-                    col.changedDirs.append(p)
+                    col.changedDirs.append((p, recursive))
                     if col.changedDirs.count > 3000 {
                         col.aborted = true
                         col.sem.signal()
@@ -1139,52 +1156,87 @@ struct FileScanner: Sendable {
     ) -> FileNode? {
         guard let indexURL = indexFileURL(for: rootPath) else { return nil }
         var savedEventID: UInt64 = 0
-        guard let arena = TreeArena(persistedFile: indexURL, rootURL: url, expectedEventID: &savedEventID) else {
+        var oldHardlinks: [TreeArena.HardlinkRecord] = []
+        guard let arena = TreeArena(persistedFile: indexURL, rootURL: url,
+                                    expectedEventID: &savedEventID,
+                                    hardlinksOut: &oldHardlinks) else {
             return nil
+        }
+        let canonicalRoot: String = rootPath.withCString { cPath in
+            guard let resolved = realpath(cPath, nil) else { return rootPath }
+            defer { free(resolved) }
+            return String(cString: resolved)
         }
         let nextEventID = FSEventsGetCurrentEventId()
-        guard let rawChanged = queryFSEventsChangedDirs(rootPath: rootPath, since: savedEventID) else {
+        guard let rawChanged = queryFSEventsChangedDirs(rootPath: canonicalRoot, since: savedEventID) else {
             return nil
         }
 
-        // Deduplicate and normalize changed directory paths.
-        var seen = Set<String>()
-        var changedDirs: [String] = []
-        for raw in rawChanged {
+        // Deduplicate and merge recursive flags per normalized directory path.
+        var dirFlags: [String: Bool] = [:]
+        for (raw, recursive) in rawChanged {
             let p = raw.count > 1 && raw.hasSuffix("/") ? String(raw.dropLast()) : raw
-            // Skip changes inside Tessera's own cache file!
             if p.contains("/Caches/Tessera") { continue }
-            if seen.insert(p).inserted {
-                changedDirs.append(p)
-            }
+            dirFlags[p] = (dirFlags[p] ?? false) || recursive
         }
-        changedDirs.sort { $0.count < $1.count }
+        let changedDirs = dirFlags
+            .map { (path: $0.key, recursive: $0.value) }
+            .sorted { $0.path.count < $1.path.count }
+        let dirtyPathSet = Set(dirFlags.keys)
 
-        let prefix = rootPath == "/" ? "/" : (rootPath.hasSuffix("/") ? rootPath : rootPath + "/")
+        let prefix = canonicalRoot == "/" ? "/" : (canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/")
         let scratch = BulkScratch()
         var result = DirResult()
+        var newHardlinks: [TreeArena.HardlinkRecord] = []
+        var alreadyRescanned = Set<Int32>()
 
-        for dirPath in changedDirs {
+        for (dirPath, recursive) in changedDirs {
             if skippedPaths.contains(where: { dirPath == $0 || dirPath.hasPrefix($0 + "/") }) { continue }
-            guard let dirIdx = findArenaNode(atPath: dirPath, rootPath: rootPath, prefix: prefix, in: arena) else {
+            guard let (targetIdx, targetPath, forceRec) = resolveTargetNode(
+                atPath: dirPath, rootPath: canonicalRoot, prefix: prefix, recursive: recursive, in: arena
+            ) else {
                 continue
             }
-            if access(dirPath, F_OK) != 0 {
-                if dirIdx != 0 { arena.removeNode(at: dirIdx) }
+            if alreadyRescanned.contains(targetIdx) { continue }
+            if access(targetPath, F_OK) != 0 {
+                if targetIdx != 0 {
+                    arena.markSubtreeDeleted(at: targetIdx)
+                    arena.removeNode(at: targetIdx)
+                }
                 continue
             }
-            rescanSubtree(dirIdx: dirIdx, dirPath: dirPath, arena: arena,
-                          allowedDevices: allowedDevices, scratch: scratch, result: &result)
+            alreadyRescanned.insert(targetIdx)
+            rescanSubtree(
+                dirIdx: targetIdx, dirPath: targetPath,
+                forceRecursive: forceRec, dirtyPaths: dirtyPathSet,
+                arena: arena, allowedDevices: allowedDevices,
+                scratch: scratch, result: &result, newHardlinks: &newHardlinks
+            )
         }
 
         let rootNode = arena.node(at: 0)
         if !changedDirs.isEmpty {
+            // Reconcile hardlinks across surviving old nodes + newly scanned nodes.
+            var seenInodes = Set<UInt64>()
+            var updatedHardlinks: [TreeArena.HardlinkRecord] = []
+            updatedHardlinks.reserveCapacity(oldHardlinks.count + newHardlinks.count)
+
+            for rec in oldHardlinks where !arena.isDeleted(at: rec.nodeIdx) {
+                let sz = seenInodes.insert(rec.devIno).inserted ? rec.rawSize : 0
+                arena.overrideSize(at: rec.nodeIdx, sz)
+                updatedHardlinks.append(rec)
+            }
+            for rec in newHardlinks where !arena.isDeleted(at: rec.nodeIdx) {
+                let sz = seenInodes.insert(rec.devIno).inserted ? rec.rawSize : 0
+                arena.overrideSize(at: rec.nodeIdx, sz)
+                updatedHardlinks.append(rec)
+            }
+
             attachCrossMounts(to: rootNode, rootPath: rootPath)
             arena.recomputeDirectorySizes()
-            arena.savePersisted(to: indexURL, fsEventID: nextEventID)
+            arena.savePersisted(to: indexURL, fsEventID: nextEventID, hardlinks: updatedHardlinks)
         } else {
-            // Update eventID even when 0 dirs changed so next query starts closer to head.
-            arena.savePersisted(to: indexURL, fsEventID: nextEventID)
+            arena.savePersisted(to: indexURL, fsEventID: nextEventID, hardlinks: oldHardlinks)
         }
         attachHiddenSpace(to: rootNode, volumeUsed: volumeUsed, isVolumeRoot: isVolumeRoot)
 
@@ -1198,41 +1250,64 @@ struct FileScanner: Sendable {
         return rootNode
     }
 
-    private static func findArenaNode(atPath dirPath: String, rootPath: String, prefix: String, in arena: TreeArena) -> Int32? {
-        if dirPath == rootPath { return 0 }
+    /// Resolve `dirPath` in `arena`, falling back to the nearest existing ancestor
+    /// (with `forceRecursive = true`) if an intermediate parent directory isn't in `arena` yet.
+    private static func resolveTargetNode(
+        atPath dirPath: String, rootPath: String, prefix: String, recursive: Bool, in arena: TreeArena
+    ) -> (idx: Int32, path: String, forceRecursive: Bool)? {
+        if dirPath == rootPath { return (0, rootPath, recursive) }
         guard dirPath.hasPrefix(prefix) else { return nil }
         let rel = dirPath.dropFirst(prefix.count)
         var cur: Int32 = 0
+        var curPath = rootPath.hasSuffix("/") ? String(rootPath.dropLast()) : rootPath
+        if curPath.isEmpty { curPath = "" }
         for comp in rel.split(separator: "/") {
-            guard let next = arena.findChild(named: String(comp), under: cur) else { return nil }
+            let name = String(comp)
+            guard let next = arena.findChild(named: name, under: cur) else {
+                // Ancestor exists at (cur, curPath); force recursive rescan from it.
+                let resolvedPath = curPath.isEmpty ? "/" : curPath
+                return (cur, resolvedPath, true)
+            }
             cur = next
+            curPath += "/" + name
         }
-        return cur
+        return (cur, dirPath, recursive)
     }
 
     private static func rescanSubtree(
         dirIdx: Int32,
         dirPath: String,
+        forceRecursive: Bool,
+        dirtyPaths: Set<String>,
         arena: TreeArena,
         allowedDevices: Set<UInt32>,
         scratch: BulkScratch,
-        result: inout DirResult
+        result: inout DirResult,
+        newHardlinks: inout [TreeArena.HardlinkRecord]
     ) {
-        var stack: [(idx: Int32, path: String)] = [(dirIdx, dirPath)]
-        while let (curIdx, curPath) = stack.popLast() {
-            // Snapshot existing direct child directories by name so unchanged subtrees stay intact.
+        var stack: [(idx: Int32, path: String, recursive: Bool)] = [(dirIdx, dirPath, forceRecursive)]
+        while let (curIdx, curPath, curRecursive) = stack.popLast() {
             var existingDirs: [String: Int32] = [:]
+            var oldChildren: [Int32] = []
             var c = arena.firstChildIdx(at: curIdx)
             while c >= 0 {
-                if !arena.isDeleted(at: c), arena.isDirectory(at: c), !arena.isSynthetic(at: c) {
-                    existingDirs[arena.name(at: c)] = c
+                if !arena.isDeleted(at: c) {
+                    if arena.isDirectory(at: c), !arena.isSynthetic(at: c) {
+                        existingDirs[arena.name(at: c)] = c
+                    } else if !arena.isSynthetic(at: c) {
+                        arena.markNodeDeleted(at: c)
+                    }
+                    oldChildren.append(c)
                 }
                 c = arena.nextSiblingIdx(at: c)
             }
             arena.clearChildren(of: curIdx)
 
             if BulkDirScanner.isHangProne(curPath) {
-                guard let entries = BulkDirScanner.workerEntries(atPath: curPath, scratch: scratch) else { continue }
+                guard let entries = BulkDirScanner.workerEntries(atPath: curPath, scratch: scratch) else {
+                    for old in oldChildren { arena.markSubtreeDeleted(at: old) }
+                    continue
+                }
                 buildResult(forEntries: entries, parentPath: curPath, allowedDevices: allowedDevices, into: &result)
             } else {
                 BulkDirScanner.withRawBREntries(atPath: curPath, scratch: scratch) { buf in
@@ -1240,32 +1315,56 @@ struct FileScanner: Sendable {
                 }
             }
 
+            var relinkedSet = Set<Int32>()
             let curHasSlash = curPath.hasSuffix("/")
+            var createdIndices: [Int32] = []
+            createdIndices.reserveCapacity(result.entries.count)
+
             result.nameBytes.withUnsafeBufferPointer { nameBuf in
                 let base = nameBuf.baseAddress ?? UnsafePointer<UInt8>(bitPattern: 1)!
                 for entry in result.entries {
                     if entry.isDirectory && entry.shouldDescend {
                         let nameStr = String(decoding: UnsafeBufferPointer(start: base + entry.nameOffset, count: entry.nameLength), as: UTF8.self)
-                        if let oldIdx = existingDirs[nameStr],
+                        let childPath = curHasSlash ? curPath + nameStr : curPath + "/" + nameStr
+                        if !curRecursive,
+                           !dirtyPaths.contains(childPath),
+                           let oldIdx = existingDirs[nameStr],
                            arena.modTime(at: oldIdx) != 0,
                            arena.modTime(at: oldIdx) == entry.modTime,
                            arena.kind(at: oldIdx) == entry.kind {
                             arena.relinkChild(oldIdx, under: curIdx)
+                            relinkedSet.insert(oldIdx)
+                            createdIndices.append(oldIdx)
                             continue
                         }
                         let newIdx = arena.appendNode(
                             parent: curIdx, namePtr: base + entry.nameOffset, nameLen: entry.nameLength,
                             isDirectory: true, size: 0, kind: entry.kind, modTime: entry.modTime
                         )
-                        let childPath = curHasSlash ? curPath + nameStr : curPath + "/" + nameStr
-                        stack.append((newIdx, childPath))
+                        createdIndices.append(newIdx)
+                        stack.append((newIdx, childPath, curRecursive))
                     } else {
-                        _ = arena.appendNode(
+                        let newIdx = arena.appendNode(
                             parent: curIdx, namePtr: base + entry.nameOffset, nameLen: entry.nameLength,
                             isDirectory: entry.isDirectory, size: entry.size, kind: entry.kind, modTime: entry.modTime
                         )
+                        createdIndices.append(newIdx)
                     }
                 }
+            }
+
+            // Any old child directories that were NOT relinked are now dead; mark their subtrees deleted
+            // so stale hardlinks inside them are excluded during reconciliation.
+            for (_, oldDirIdx) in existingDirs where !relinkedSet.contains(oldDirIdx) {
+                arena.markSubtreeDeleted(at: oldDirIdx)
+            }
+
+            for ref in result.hardlinks {
+                let nodeIdx = createdIndices[ref.childOffset]
+                let key = (UInt64(ref.device & 0xFFFF) << 48) | (ref.inode & 0x0000_FFFF_FFFF_FFFF)
+                newHardlinks.append(TreeArena.HardlinkRecord(
+                    nodeIdx: nodeIdx, devIno: key, rawSize: arena.size(at: nodeIdx)
+                ))
             }
         }
     }

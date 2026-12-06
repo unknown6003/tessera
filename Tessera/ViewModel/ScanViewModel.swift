@@ -89,9 +89,11 @@ final class ScanViewModel: ObservableObject {
         // via deletions the user just made — has a new modtime, so it's re-scanned
         // for fresh sizes.
         let rawCache = scanCache[volumeURL]?.rootNode ?? (volumeURL == scannedURL ? rootNode : nil)
-        // Skip incremental cache for very large trees (>1M nodes) so we never hold
-        // two full-disk trees + a directory path map in memory simultaneously.
-        let cache = (rawCache?.totalArenaNodes ?? 0) <= 1_000_000 ? rawCache : nil
+        // Prefer persisted FSEvents warm scan when available (handles in-place file
+        // edits where parent dir mtime doesn't change). Otherwise skip in-memory cache
+        // for very large trees (>1M nodes) to avoid 2x memory.
+        let useFSEvents = FileScanner.hasPersistedIndex(for: volumeURL)
+        let cache = (!useFSEvents && (rawCache?.totalArenaNodes ?? 0) <= 1_000_000) ? rawCache : nil
         // The local reference above is all the incremental scanner needs. Do not
         // retain a second root for the same source in the LRU while rebuilding it;
         // reused subtrees already stay alive through `cache`.

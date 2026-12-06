@@ -1275,4 +1275,86 @@ struct EngineTests {
         // Recoverable from the Finder Trash, but no longer at the original path.
         #expect(!FileManager.default.fileExists(atPath: file.path))
     }
+
+    // MARK: 27 — FSEvents warm-scan parity
+
+    @Test("FSEvents warm scan matches fresh full scan exactly after create, in-place modify, rename, hardlink, and delete")
+    func fsEventsWarmScanParity() async throws {
+        let root = try makeTempDir()
+        defer {
+            if let idx = FileScanner.indexFileURL(for: root.path) {
+                try? FileManager.default.removeItem(at: idx)
+            }
+            FileScanner._enableIndexForTesting = false
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let subA = root.appendingPathComponent("subA")
+        let subB = root.appendingPathComponent("subB")
+        let nested = subA.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: subB, withIntermediateDirectories: true)
+
+        let inPlaceFile = nested.appendingPathComponent("inplace.bin")
+        let toDeleteFile = subA.appendingPathComponent("delete_me.bin")
+        let toRenameFile = subB.appendingPathComponent("old_name.bin")
+        let hlOrigin = subA.appendingPathComponent("hl_origin.bin")
+        let hlCopy = subB.appendingPathComponent("hl_copy.bin")
+
+        try Data(repeating: 0xAA, count: 16_384).write(to: inPlaceFile)
+        try Data(repeating: 0xBB, count: 32_768).write(to: toDeleteFile)
+        try Data(repeating: 0xCC, count: 8_192).write(to: toRenameFile)
+        try Data(repeating: 0xDD, count: 65_536).write(to: hlOrigin)
+        try FileManager.default.linkItem(at: hlOrigin, to: hlCopy)
+
+        FileScanner._enableIndexForTesting = true
+        if let idx = FileScanner.indexFileURL(for: root.path) {
+            try? FileManager.default.removeItem(at: idx)
+        }
+
+        // 1. Initial full scan (writes persisted mmap index + FSEvents ID).
+        let initial = try await FileScanner.scan(url: root) { _ in }
+        #expect(initial.size > 0)
+        #expect(FileScanner.hasPersistedIndex(for: root))
+
+        // 2. Mutate: in-place append (parent dir mtime unchanged!), delete, rename, create, and delete one hardlink.
+        let handle = try FileHandle(forUpdating: inPlaceFile)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(repeating: 0xEE, count: 49_152))
+        try handle.close()
+
+        try FileManager.default.removeItem(at: toDeleteFile)
+        try FileManager.default.removeItem(at: hlOrigin) // hlCopy must still retain the 65_536 bytes!
+        try FileManager.default.moveItem(at: toRenameFile, to: subB.appendingPathComponent("new_name.bin"))
+
+        let newSub = root.appendingPathComponent("newSub/deep")
+        try FileManager.default.createDirectory(at: newSub, withIntermediateDirectories: true)
+        try Data(repeating: 0xFF, count: 24_576).write(to: newSub.appendingPathComponent("fresh.bin"))
+
+        // Allow FSEvents daemon to flush its journal for the temp directory.
+        try await Task.sleep(for: .milliseconds(1500))
+
+        // 3. Warm FSEvents scan.
+        let warm = try await FileScanner.scan(url: root) { _ in }
+
+        // 4. Fresh full scan (bypassing index) as ground truth.
+        FileScanner._enableIndexForTesting = false
+        let fresh = try await FileScanner.scan(url: root) { _ in }
+
+        func snapshot(_ node: FileNode) -> [String] {
+            var out: [String] = []
+            func walk(_ n: FileNode, prefix: String) {
+                let p = prefix + "/" + n.name
+                out.append("\(p)|\(n.isDirectory)|\(n.size)")
+                for c in n.children.sorted(by: { $0.name < $1.name }) {
+                    walk(c, prefix: p)
+                }
+            }
+            walk(node, prefix: "")
+            return out
+        }
+
+        #expect(warm.size == fresh.size)
+        #expect(snapshot(warm) == snapshot(fresh))
+    }
 }
