@@ -69,12 +69,12 @@ final class TreeArena: @unchecked Sendable {
     private static let flagKindMask: UInt8  = 0x0E
     private static let flagDeleted: UInt8   = 0x10
 
-    private static let chunkShift = 16
-    private static let chunkSize  = 1 << chunkShift   // 65,536 nodes
+    private static let chunkShift = 14
+    private static let chunkSize  = 1 << chunkShift   // 16,384 nodes
     private static let chunkMask  = chunkSize - 1
 
-    private static let nameBlockShift = 21
-    private static let nameBlockSize  = 1 << nameBlockShift // 2 MB
+    private static let nameBlockShift = 19
+    private static let nameBlockSize  = 1 << nameBlockShift // 512 KB
     private static let nameBlockMask  = nameBlockSize - 1
 
     private final class NodeChunk {
@@ -92,6 +92,22 @@ final class TreeArena: @unchecked Sendable {
         static var totalByteCount: Int {
             let n = TreeArena.chunkSize
             return n * (8 + 8 + 4 + 4 + 4 + 4 + 2 + 1)
+        }
+
+        init(sizes: UnsafeMutablePointer<Int64>, modTimes: UnsafeMutablePointer<Int64>,
+             parents: UnsafeMutablePointer<Int32>, firstChild: UnsafeMutablePointer<Int32>,
+             nextSibling: UnsafeMutablePointer<Int32>, nameOffsets: UnsafeMutablePointer<UInt32>,
+             nameLengths: UnsafeMutablePointer<UInt16>, flags: UnsafeMutablePointer<UInt8>) {
+            self.basePtr = nil
+            self.isMmap = true
+            self.sizes = sizes
+            self.modTimes = modTimes
+            self.parents = parents
+            self.firstChild = firstChild
+            self.nextSibling = nextSibling
+            self.nameOffsets = nameOffsets
+            self.nameLengths = nameLengths
+            self.flags = flags
         }
 
         init(backing: MmapBacking?) {
@@ -136,10 +152,12 @@ final class TreeArena: @unchecked Sendable {
     }
 
     private let backing: MmapBacking?
+    private let loadedFileMapping: (ptr: UnsafeMutableRawPointer, len: Int)?
     private var chunks: [NodeChunk] = []
     private var nameBlocks: [(ptr: UnsafeMutablePointer<UInt8>, isMmap: Bool)] = []
     private var nameBlockUsed: Int = 0
     private(set) var count: Int = 0
+    var hasRelinkedNodes = false
 
     let rootURL: URL
 
@@ -158,6 +176,7 @@ final class TreeArena: @unchecked Sendable {
 
     init(rootURL: URL, rootName: String) {
         self.rootURL = rootURL
+        self.loadedFileMapping = nil
         let mmapBacking = MmapBacking()
         self.backing = mmapBacking
         chunks.append(NodeChunk(backing: mmapBacking))
@@ -177,8 +196,129 @@ final class TreeArena: @unchecked Sendable {
         }
     }
 
+    private static let cacheMagic: UInt64 = 0x5445535345524132 // "TESSERA2"
+    private static let cacheVersion: UInt32 = 1
+    private static let headerBytes = 64
+
+    /// Load a previously persisted `TreeArena` via `mmap(MAP_PRIVATE)` (clean pages
+    /// use 0 dirty footprint; edits copy-on-write).
+    init?(persistedFile url: URL, rootURL: URL, expectedEventID: inout UInt64) {
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        var st = Darwin.stat()
+        guard fstat(fd, &st) == 0, st.st_size >= off_t(Self.headerBytes) else {
+            close(fd); return nil
+        }
+        let fileLen = Int(st.st_size)
+        guard let raw = mmap(nil, fileLen, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0),
+              raw != MAP_FAILED else {
+            close(fd); return nil
+        }
+        close(fd)
+
+        let magic = raw.load(fromByteOffset: 0, as: UInt64.self)
+        let version = raw.load(fromByteOffset: 8, as: UInt32.self)
+        let nodeCount = Int(raw.load(fromByteOffset: 12, as: Int32.self))
+        let chunkCount = Int(raw.load(fromByteOffset: 16, as: Int32.self))
+        let blockCount = Int(raw.load(fromByteOffset: 20, as: Int32.self))
+        let blockUsed = Int(raw.load(fromByteOffset: 24, as: Int32.self))
+        let savedEventID = raw.load(fromByteOffset: 32, as: UInt64.self)
+
+        let expectedLen = Self.headerBytes
+            + chunkCount * NodeChunk.totalByteCount
+            + blockCount * Self.nameBlockSize
+        guard magic == Self.cacheMagic, version == Self.cacheVersion,
+              nodeCount > 0, chunkCount > 0, blockCount > 0,
+              fileLen == expectedLen else {
+            munmap(raw, fileLen)
+            return nil
+        }
+
+        expectedEventID = savedEventID
+        self.rootURL = rootURL
+        self.loadedFileMapping = (raw, fileLen)
+        self.backing = MmapBacking()
+        self.count = nodeCount
+        self.nameBlockUsed = blockUsed
+
+        var cursor = raw + Self.headerBytes
+        let n = Self.chunkSize
+        for _ in 0 ..< chunkCount {
+            let sizes       = cursor.bindMemory(to: Int64.self, capacity: n);  cursor += n * 8
+            let modTimes    = cursor.bindMemory(to: Int64.self, capacity: n);  cursor += n * 8
+            let parents     = cursor.bindMemory(to: Int32.self, capacity: n);  cursor += n * 4
+            let firstChild  = cursor.bindMemory(to: Int32.self, capacity: n);  cursor += n * 4
+            let nextSibling = cursor.bindMemory(to: Int32.self, capacity: n);  cursor += n * 4
+            let nameOffsets = cursor.bindMemory(to: UInt32.self, capacity: n); cursor += n * 4
+            let nameLengths = cursor.bindMemory(to: UInt16.self, capacity: n); cursor += n * 2
+            let flags       = cursor.bindMemory(to: UInt8.self, capacity: n);  cursor += n
+            chunks.append(NodeChunk(
+                sizes: sizes, modTimes: modTimes, parents: parents,
+                firstChild: firstChild, nextSibling: nextSibling,
+                nameOffsets: nameOffsets, nameLengths: nameLengths, flags: flags
+            ))
+        }
+        for _ in 0 ..< blockCount {
+            nameBlocks.append((cursor.bindMemory(to: UInt8.self, capacity: Self.nameBlockSize), true))
+            cursor += Self.nameBlockSize
+        }
+    }
+
+    func savePersisted(to url: URL, fsEventID: UInt64) {
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmp = url.appendingPathExtension("tmp.\(getpid())")
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        guard fd >= 0 else { return }
+
+        var header = [UInt8](repeating: 0, count: Self.headerBytes)
+        header.withUnsafeMutableBytes { buf in
+            buf.storeBytes(of: Self.cacheMagic, toByteOffset: 0, as: UInt64.self)
+            buf.storeBytes(of: Self.cacheVersion, toByteOffset: 8, as: UInt32.self)
+            buf.storeBytes(of: Int32(count), toByteOffset: 12, as: Int32.self)
+            buf.storeBytes(of: Int32(chunks.count), toByteOffset: 16, as: Int32.self)
+            buf.storeBytes(of: Int32(nameBlocks.count), toByteOffset: 20, as: Int32.self)
+            buf.storeBytes(of: Int32(nameBlockUsed), toByteOffset: 24, as: Int32.self)
+            buf.storeBytes(of: fsEventID, toByteOffset: 32, as: UInt64.self)
+        }
+        func writeAll(_ ptr: UnsafeRawPointer, _ len: Int) -> Bool {
+            var off = 0
+            while off < len {
+                let w = Darwin.write(fd, ptr + off, len - off)
+                if w <= 0 { return false }
+                off += w
+            }
+            return true
+        }
+
+        var ok = header.withUnsafeBytes { writeAll($0.baseAddress!, Self.headerBytes) }
+        let n = Self.chunkSize
+        for chunk in chunks where ok {
+            ok = writeAll(chunk.sizes, n * 8)
+                && writeAll(chunk.modTimes, n * 8)
+                && writeAll(chunk.parents, n * 4)
+                && writeAll(chunk.firstChild, n * 4)
+                && writeAll(chunk.nextSibling, n * 4)
+                && writeAll(chunk.nameOffsets, n * 4)
+                && writeAll(chunk.nameLengths, n * 2)
+                && writeAll(chunk.flags, n)
+        }
+        for blk in nameBlocks where ok {
+            ok = writeAll(blk.ptr, Self.nameBlockSize)
+        }
+        close(fd)
+        if ok {
+            _ = Darwin.rename(tmp.path, url.path)
+        } else {
+            unlink(tmp.path)
+        }
+    }
+
     deinit {
         for blk in nameBlocks where !blk.isMmap { blk.ptr.deallocate() }
+        if let m = loadedFileMapping {
+            munmap(m.ptr, m.len)
+        }
     }
 
     @inline(__always)
@@ -323,6 +463,40 @@ final class TreeArena: @unchecked Sendable {
         return out.isEmpty ? "/" : out
     }
 
+    /// Write NUL-terminated UTF-8 path for `idx` into `buf` using `indexScratch`
+    /// without allocating any `String` or `[String]` on the hot scan path.
+    func writeCPath(at idx: Int32, into buf: inout [UInt8], indexScratch: inout [Int32]) {
+        buf.removeAll(keepingCapacity: true)
+        indexScratch.removeAll(keepingCapacity: true)
+        var cur = idx
+        while cur > 0 {
+            indexScratch.append(cur)
+            cur = parent(at: cur)
+        }
+        var rootStr = rootURL.path
+        rootStr.withUTF8 { rbuf in
+            if rbuf.count > 1 && rbuf.last == UInt8(ascii: "/") {
+                buf.append(contentsOf: rbuf.dropLast())
+            } else if rbuf.count == 1 && rbuf[0] == UInt8(ascii: "/") {
+                // "/" root: don't append, each component adds "/"
+            } else {
+                buf.append(contentsOf: rbuf)
+            }
+        }
+        for i in stride(from: indexScratch.count - 1, through: 0, by: -1) {
+            let nodeIdx = Int(indexScratch[i])
+            let chunk = chunks[nodeIdx >> Self.chunkShift]
+            let cOff = nodeIdx & Self.chunkMask
+            let len = Int(chunk.nameLengths[cOff])
+            let packed = Int(chunk.nameOffsets[cOff])
+            let ptr = nameBlocks[packed >> Self.nameBlockShift].ptr.advanced(by: packed & Self.nameBlockMask)
+            buf.append(UInt8(ascii: "/"))
+            buf.append(contentsOf: UnsafeBufferPointer(start: ptr, count: len))
+        }
+        if buf.isEmpty { buf.append(UInt8(ascii: "/")) }
+        buf.append(0)
+    }
+
     func url(at idx: Int32) -> URL {
         if idx == 0 { return rootURL }
         return URL(fileURLWithPath: path(at: idx), isDirectory: isDirectory(at: idx))
@@ -342,9 +516,55 @@ final class TreeArena: @unchecked Sendable {
         chunk.firstChild[cOff] = -1
     }
 
-    /// Bottom-up aggregation in O(N) using the invariant that `parent < child`.
+    func clearChildren(of parentIdx: Int32) {
+        let p = Int(parentIdx)
+        chunks[p >> Self.chunkShift].firstChild[p & Self.chunkMask] = -1
+    }
+
+    func relinkChild(_ childIdx: Int32, under parentIdx: Int32) {
+        hasRelinkedNodes = true
+        let c = Int(childIdx)
+        let p = Int(parentIdx)
+        let cChunk = chunks[c >> Self.chunkShift]
+        let cOff = c & Self.chunkMask
+        let pChunk = chunks[p >> Self.chunkShift]
+        let pOff = p & Self.chunkMask
+        cChunk.parents[cOff] = parentIdx
+        cChunk.nextSibling[cOff] = pChunk.firstChild[pOff]
+        pChunk.firstChild[pOff] = childIdx
+    }
+
+    /// Bottom-up aggregation in O(N). Uses fast linear reverse pass when `parent < child`
+    /// holds; falls back to iterative post-order when FSEvents relinking broke index order.
     func recomputeDirectorySizes() {
         guard count > 0 else { return }
+        if hasRelinkedNodes {
+            var order: [Int32] = []
+            order.reserveCapacity(count / 4)
+            var stack: [Int32] = [0]
+            while let idx = stack.popLast() {
+                if isDeleted(at: idx) { continue }
+                if isDirectory(at: idx) && kind(at: idx) != .crossVolume {
+                    order.append(idx)
+                    var c = firstChildIdx(at: idx)
+                    while c >= 0 {
+                        if !isDeleted(at: c) { stack.append(c) }
+                        c = nextSiblingIdx(at: c)
+                    }
+                }
+            }
+            for idx in order.reversed() {
+                var sum: Int64 = 0
+                var c = firstChildIdx(at: idx)
+                while c >= 0 {
+                    if !isDeleted(at: c) { sum &+= size(at: c) }
+                    c = nextSiblingIdx(at: c)
+                }
+                overrideSize(at: idx, sum)
+            }
+            backing?.releaseAllDirty()
+            return
+        }
         for i in 0 ..< count {
             let chunk = chunks[i >> Self.chunkShift]
             let cOff = i & Self.chunkMask

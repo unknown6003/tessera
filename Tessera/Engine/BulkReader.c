@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/attr.h>
+#include <sys/mman.h>
 #include <sys/vnode.h>
 #include <sys/stat.h>
 #include <mach/mach_time.h>
@@ -132,26 +133,24 @@ static int br_ensure_capacity(BRDirBuffer *buf, int needed) {
     if (needed <= buf->capacity) return 1;
     int new_cap = buf->capacity > 0 ? buf->capacity * 2 : 2048;
     while (new_cap < needed) new_cap *= 2;
-    if (buf->heap_allocated) {
-        BREntry *grown = (BREntry *)realloc(buf->entries, (size_t)new_cap * sizeof(BREntry));
-        if (!grown) return 0;
-        buf->entries = grown;
-    } else {
-        BREntry *heap = (BREntry *)malloc((size_t)new_cap * sizeof(BREntry));
-        if (!heap) return 0;
-        if (buf->count > 0) {
-            memcpy(heap, buf->entries, (size_t)buf->count * sizeof(BREntry));
-        }
-        buf->entries = heap;
-        buf->heap_allocated = 1;
+    size_t new_bytes = (size_t)new_cap * sizeof(BREntry);
+    void *mem = mmap(NULL, new_bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (mem == MAP_FAILED) return 0;
+    if (buf->count > 0) {
+        memcpy(mem, buf->entries, (size_t)buf->count * sizeof(BREntry));
     }
+    if (buf->heap_allocated && buf->entries) {
+        munmap(buf->entries, (size_t)buf->capacity * sizeof(BREntry));
+    }
+    buf->entries = (BREntry *)mem;
     buf->capacity = new_cap;
+    buf->heap_allocated = 1;
     return 1;
 }
 
 void br_free_dir_buffer(BRDirBuffer *buf) {
     if (buf && buf->heap_allocated && buf->entries) {
-        free(buf->entries);
+        munmap(buf->entries, (size_t)buf->capacity * sizeof(BREntry));
         buf->entries = NULL;
         buf->heap_allocated = 0;
     }

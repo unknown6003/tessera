@@ -1,4 +1,6 @@
 import Foundation
+import CoreServices
+import CryptoKit
 
 enum FileScannerError: LocalizedError {
     case sourceUnavailable(URL)
@@ -107,6 +109,18 @@ struct FileScanner: Sendable {
         let volumeUsed = volumeUsedBytes(for: url)
         let isVolumeRoot = (try? url.resourceValues(forKeys: [.isVolumeKey]))?.isVolume ?? (rootPath == "/")
 
+        // Warm FSEvents + persisted mmap index fast path: if we have a saved
+        // TreeArena for this root and FSEvents history is intact, re-scan only
+        // the directories modified since the last scan (< 2s typical).
+        if cache == nil,
+           let warmNode = tryWarmFSEventsScan(
+               url: url, rootPath: rootPath, allowedDevices: allowedDevices,
+               volumeUsed: volumeUsed, isVolumeRoot: isVolumeRoot, onProgress: onProgress
+           ) {
+            return warmNode
+        }
+
+        let scanStartEventID = FSEventsGetCurrentEventId()
         let rootName = url.lastPathComponent.isEmpty ? rootPath : url.lastPathComponent
         let arena = TreeArena(rootURL: url, rootName: rootName)
         let rootNode = arena.node(at: 0)
@@ -123,6 +137,8 @@ struct FileScanner: Sendable {
             cacheMap: cacheMap,
             volumeUsed: volumeUsed,
             isVolumeRoot: isVolumeRoot,
+            scanStartEventID: scanStartEventID,
+            persistURL: cache == nil ? indexFileURL(for: rootPath) : nil,
             progress: progress,
             onProgress: onProgress
         )
@@ -553,6 +569,8 @@ struct FileScanner: Sendable {
         private let cacheMap: [String: FileNode]?
         private let volumeUsed: Int64
         private let isVolumeRoot: Bool
+        private let scanStartEventID: UInt64
+        private let persistURL: URL?
         private let onProgress: @Sendable (ScanProgress) -> Void
         private let workerCount: Int
 
@@ -566,7 +584,9 @@ struct FileScanner: Sendable {
 
         init(arena: TreeArena, rootNode: FileNode, allowedDevices: Set<UInt32>,
              cacheMap: [String: FileNode]?,
-             volumeUsed: Int64, isVolumeRoot: Bool, progress: ScanProgress,
+             volumeUsed: Int64, isVolumeRoot: Bool,
+             scanStartEventID: UInt64, persistURL: URL?,
+             progress: ScanProgress,
              onProgress: @escaping @Sendable (ScanProgress) -> Void) {
             self.arena = arena
             self.rootNode = rootNode
@@ -574,9 +594,12 @@ struct FileScanner: Sendable {
             self.cacheMap = cacheMap
             self.volumeUsed = volumeUsed
             self.isVolumeRoot = isVolumeRoot
+            self.scanStartEventID = scanStartEventID
+            self.persistURL = persistURL
             self.onProgress = onProgress
             self.progress = progress
             self.queue = [0]
+            self.queue.reserveCapacity(65536)
             if let override = ProcessInfo.processInfo.environment["SO_SCAN_WORKERS"],
                let n = Int(override), n > 0 {
                 self.workerCount = n
@@ -588,7 +611,7 @@ struct FileScanner: Sendable {
                 // keeps interaction responsive while still parallelizing metadata I/O.
                 // Override with SO_SCAN_WORKERS.
                 let cores = ProcessInfo.processInfo.activeProcessorCount
-                self.workerCount = min(max(cores, 4), 12)
+                self.workerCount = min(max(cores, 4), 8)
             }
         }
 
@@ -624,9 +647,13 @@ struct FileScanner: Sendable {
         // MARK: Worker loop
 
         private func workerLoop() {
-            // One reusable buffer set and DirResult per worker, for its whole lifetime.
+            // One reusable buffer set, path buffer, and DirResult per worker.
             let scratch = BulkScratch()
             var result = DirResult()
+            var pathBuf: [UInt8] = []
+            pathBuf.reserveCapacity(1024)
+            var indexScratch: [Int32] = []
+            indexScratch.reserveCapacity(64)
             while true {
                 cond.lock()
                 // Wait for work, cancellation, or completion.
@@ -648,11 +675,11 @@ struct FileScanner: Sendable {
                     return
                 }
                 let nodeIdx = queue.removeLast()
-                let path = arena.path(at: nodeIdx)
+                arena.writeCPath(at: nodeIdx, into: &pathBuf, indexScratch: &indexScratch)
                 activeWorkers += 1
                 cond.unlock()
 
-                enumerate(path: path, scratch: scratch, result: &result)
+                enumerate(nodeIdx: nodeIdx, pathBuf: &pathBuf, scratch: scratch, result: &result)
 
                 cond.lock()
                 if cancelled {
@@ -667,15 +694,30 @@ struct FileScanner: Sendable {
                     cond.unlock()
                     return
                 }
-                let progressToEmit = merge(result, parentIdx: nodeIdx, path: path)
+                let progressToEmit = merge(result, parentIdx: nodeIdx, pathBuf: pathBuf)
+                let shouldRelieve = (progress.dirsScanned & 0x3FFF) == 0
                 activeWorkers -= 1
                 cond.unlock()
+                if shouldRelieve {
+                    malloc_zone_pressure_relief(nil, 1 << 30)
+                }
                 if let progressToEmit { onProgress(progressToEmit) }
             }
         }
 
-        private func enumerate(path: String, scratch: BulkScratch, result: inout DirResult) {
-            if BulkDirScanner.seamsActive || BulkDirScanner.isHangProne(path) {
+        private func enumerate(nodeIdx: Int32, pathBuf: inout [UInt8], scratch: BulkScratch, result: inout DirResult) {
+            // Fast check for "/", "/System", "/Mobile Documents", "/Library/CloudStorage"
+            // without allocating a String unless needed.
+            let len = max(0, pathBuf.count - 1) // exclude NUL
+            let isRootOrSys = (len == 1 && pathBuf[0] == UInt8(ascii: "/"))
+                || (len == 7 && pathBuf.starts(with: "/System".utf8))
+            let isCloud = pathBuf.withUnsafeBufferPointer { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                let s = UnsafePointer<CChar>(OpaquePointer(base))
+                return strstr(s, "/Mobile Documents") != nil || strstr(s, "/Library/CloudStorage") != nil
+            }
+            if BulkDirScanner.seamsActive || isCloud {
+                let path = String(decoding: pathBuf.dropLast(), as: UTF8.self)
                 guard let entries = BulkDirScanner.workerEntries(atPath: path, scratch: scratch) else {
                     result.reset()
                     return
@@ -684,13 +726,17 @@ struct FileScanner: Sendable {
                                         allowedDevices: allowedDevices, cacheMap: cacheMap, into: &result)
                 return
             }
-            BulkDirScanner.withRawBREntries(atPath: path, scratch: scratch) { buf in
-                FileScanner.buildResult(forBREntries: buf, parentPath: path,
-                                        allowedDevices: allowedDevices, cacheMap: cacheMap, into: &result)
+            let parentPath = (isRootOrSys || cacheMap != nil) ? String(decoding: pathBuf.dropLast(), as: UTF8.self) : "/_"
+            pathBuf.withUnsafeBufferPointer { raw in
+                let cPath = UnsafePointer<CChar>(OpaquePointer(raw.baseAddress!))
+                BulkDirScanner.withRawBREntries(atCPath: cPath, scratch: scratch) { buf in
+                    FileScanner.buildResult(forBREntries: buf, parentPath: parentPath,
+                                            allowedDevices: allowedDevices, cacheMap: cacheMap, into: &result)
+                }
             }
         }
 
-        private func merge(_ result: DirResult, parentIdx: Int32, path: String) -> ScanProgress? {
+        private func merge(_ result: DirResult, parentIdx: Int32, pathBuf: [UInt8]) -> ScanProgress? {
             let flushed = FileScanner.flushResult(result, into: arena, parentIdx: parentIdx)
 
             queue.append(contentsOf: flushed.subdirs)
@@ -701,7 +747,6 @@ struct FileScanner: Sendable {
             progress.bytesFound += result.bytes
             progress.dirsScanned += 1
             progress.dirsDiscovered += flushed.subdirs.count
-            progress.currentPath = path
 
             // Hard-link dedup against the shared set (under the lock).
             for candidate in flushed.hardlinks {
@@ -719,11 +764,11 @@ struct FileScanner: Sendable {
                 cond.signal()
             }
 
-            // Throttled progress emission — hand the snapshot back to the caller,
-            // which emits it after unlocking.
+            // Throttled progress emission — only decode currentPath String every 250ms.
             let now = DispatchTime.now()
             if now.uptimeNanoseconds &- lastReport.uptimeNanoseconds >= Self.progressIntervalNanos {
                 lastReport = now
+                progress.currentPath = String(decoding: pathBuf.dropLast(), as: UTF8.self)
                 return progress
             }
             return nil
@@ -756,6 +801,9 @@ struct FileScanner: Sendable {
             // ancestor totals and out of the opaque "Hidden Space" wedge.
             FileScanner.attachCrossMounts(to: rootNode, rootPath: rootNode.url.path)
             rootNode.recomputeDirectorySizes()
+            if let persistURL, arena.count >= 1000, !cancelled {
+                arena.savePersisted(to: persistURL, fsEventID: scanStartEventID)
+            }
             FileScanner.attachHiddenSpace(to: rootNode, volumeUsed: volumeUsed, isVolumeRoot: isVolumeRoot)
 
             cond.lock()
@@ -978,6 +1026,247 @@ struct FileScanner: Sendable {
                 if node == nil { break }
             }
             node?.reclassifyAsCrossVolume(size: used)
+        }
+    }
+
+    // MARK: - FSEvents + Persisted mmap Index (warm scans)
+
+    private static func indexFileURL(for rootPath: String) -> URL? {
+        let env = ProcessInfo.processInfo.environment
+        if env["SO_NO_INDEX"] == "1" || BulkDirScanner.seamsActive { return nil }
+        if rootPath.hasPrefix("/var/folders") || rootPath.hasPrefix("/private/var/folders")
+            || rootPath.hasPrefix("/tmp") || rootPath.hasPrefix("/private/tmp") {
+            return nil
+        }
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let digest = SHA256.hash(data: Data(rootPath.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return caches.appendingPathComponent("Tessera/index-\(hex).tessera")
+    }
+
+    private final class FSEventsCollector: @unchecked Sendable {
+        let sem = DispatchSemaphore(value: 0)
+        var changedDirs: [String] = []
+        var aborted = false
+        var done = false
+        let rootPath: String
+        init(rootPath: String) { self.rootPath = rootPath }
+    }
+
+    private static func queryFSEventsChangedDirs(rootPath: String, since eventID: UInt64) -> [String]? {
+        guard eventID != 0 else { return nil }
+        let collector = FSEventsCollector(rootPath: rootPath)
+        let retained = Unmanaged.passRetained(collector)
+        var ctx = FSEventStreamContext(
+            version: 0,
+            info: retained.toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+        let callback: FSEventStreamCallback = { _, info, numEvents, eventPaths, eventFlags, _ in
+            guard let info else { return }
+            let col = Unmanaged<FSEventsCollector>.fromOpaque(info).takeUnretainedValue()
+            if col.done || col.aborted { return }
+            let paths = unsafeBitCast(eventPaths, to: NSArray.self)
+            for i in 0 ..< numEvents {
+                let flags = eventFlags[i]
+                if (flags & UInt32(kFSEventStreamEventFlagHistoryDone)) != 0 {
+                    col.done = true
+                    col.sem.signal()
+                    return
+                }
+                if (flags & UInt32(kFSEventStreamEventFlagKernelDropped)) != 0
+                    || (flags & UInt32(kFSEventStreamEventFlagUserDropped)) != 0
+                    || (flags & UInt32(kFSEventStreamEventFlagRootChanged)) != 0 {
+                    col.aborted = true
+                    col.sem.signal()
+                    return
+                }
+                if let p = paths[i] as? String {
+                    if (flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs)) != 0 && p == col.rootPath {
+                        col.aborted = true
+                        col.sem.signal()
+                        return
+                    }
+                    col.changedDirs.append(p)
+                    if col.changedDirs.count > 3000 {
+                        col.aborted = true
+                        col.sem.signal()
+                        return
+                    }
+                }
+            }
+        }
+
+        guard let stream = FSEventStreamCreate(
+            nil, callback, &ctx, [rootPath] as CFArray,
+            eventID, 0.0,
+            FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagNoDefer)
+        ) else {
+            retained.release()
+            return nil
+        }
+
+        let q = DispatchQueue(label: "com.tessera.fsevents")
+        FSEventStreamSetDispatchQueue(stream, q)
+        if !FSEventStreamStart(stream) {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            retained.release()
+            return nil
+        }
+
+        let timedOut = collector.sem.wait(timeout: .now() + 2.0) == .timedOut
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
+        retained.release()
+
+        guard !timedOut, collector.done, !collector.aborted else { return nil }
+        return collector.changedDirs
+    }
+
+    private static func tryWarmFSEventsScan(
+        url: URL,
+        rootPath: String,
+        allowedDevices: Set<UInt32>,
+        volumeUsed: Int64,
+        isVolumeRoot: Bool,
+        onProgress: @Sendable @escaping (ScanProgress) -> Void
+    ) -> FileNode? {
+        guard let indexURL = indexFileURL(for: rootPath) else { return nil }
+        var savedEventID: UInt64 = 0
+        guard let arena = TreeArena(persistedFile: indexURL, rootURL: url, expectedEventID: &savedEventID) else {
+            return nil
+        }
+        let nextEventID = FSEventsGetCurrentEventId()
+        guard let rawChanged = queryFSEventsChangedDirs(rootPath: rootPath, since: savedEventID) else {
+            return nil
+        }
+
+        // Deduplicate and normalize changed directory paths.
+        var seen = Set<String>()
+        var changedDirs: [String] = []
+        for raw in rawChanged {
+            let p = raw.count > 1 && raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+            // Skip changes inside Tessera's own cache file!
+            if p.contains("/Caches/Tessera") { continue }
+            if seen.insert(p).inserted {
+                changedDirs.append(p)
+            }
+        }
+        changedDirs.sort { $0.count < $1.count }
+
+        let prefix = rootPath == "/" ? "/" : (rootPath.hasSuffix("/") ? rootPath : rootPath + "/")
+        let scratch = BulkScratch()
+        var result = DirResult()
+
+        for dirPath in changedDirs {
+            if skippedPaths.contains(where: { dirPath == $0 || dirPath.hasPrefix($0 + "/") }) { continue }
+            guard let dirIdx = findArenaNode(atPath: dirPath, rootPath: rootPath, prefix: prefix, in: arena) else {
+                continue
+            }
+            if access(dirPath, F_OK) != 0 {
+                if dirIdx != 0 { arena.removeNode(at: dirIdx) }
+                continue
+            }
+            rescanSubtree(dirIdx: dirIdx, dirPath: dirPath, arena: arena,
+                          allowedDevices: allowedDevices, scratch: scratch, result: &result)
+        }
+
+        let rootNode = arena.node(at: 0)
+        if !changedDirs.isEmpty {
+            attachCrossMounts(to: rootNode, rootPath: rootPath)
+            arena.recomputeDirectorySizes()
+            arena.savePersisted(to: indexURL, fsEventID: nextEventID)
+        } else {
+            // Update eventID even when 0 dirs changed so next query starts closer to head.
+            arena.savePersisted(to: indexURL, fsEventID: nextEventID)
+        }
+        attachHiddenSpace(to: rootNode, volumeUsed: volumeUsed, isVolumeRoot: isVolumeRoot)
+
+        var prog = ScanProgress(currentPath: rootPath)
+        prog.bytesFound = rootNode.size
+        prog.dirsScanned = 1
+        prog.dirsDiscovered = 1
+        prog.volumeUsedTotal = isVolumeRoot ? volumeUsed : 0
+        prog.isComplete = true
+        onProgress(prog)
+        return rootNode
+    }
+
+    private static func findArenaNode(atPath dirPath: String, rootPath: String, prefix: String, in arena: TreeArena) -> Int32? {
+        if dirPath == rootPath { return 0 }
+        guard dirPath.hasPrefix(prefix) else { return nil }
+        let rel = dirPath.dropFirst(prefix.count)
+        var cur: Int32 = 0
+        for comp in rel.split(separator: "/") {
+            guard let next = arena.findChild(named: String(comp), under: cur) else { return nil }
+            cur = next
+        }
+        return cur
+    }
+
+    private static func rescanSubtree(
+        dirIdx: Int32,
+        dirPath: String,
+        arena: TreeArena,
+        allowedDevices: Set<UInt32>,
+        scratch: BulkScratch,
+        result: inout DirResult
+    ) {
+        var stack: [(idx: Int32, path: String)] = [(dirIdx, dirPath)]
+        while let (curIdx, curPath) = stack.popLast() {
+            // Snapshot existing direct child directories by name so unchanged subtrees stay intact.
+            var existingDirs: [String: Int32] = [:]
+            var c = arena.firstChildIdx(at: curIdx)
+            while c >= 0 {
+                if !arena.isDeleted(at: c), arena.isDirectory(at: c), !arena.isSynthetic(at: c) {
+                    existingDirs[arena.name(at: c)] = c
+                }
+                c = arena.nextSiblingIdx(at: c)
+            }
+            arena.clearChildren(of: curIdx)
+
+            if BulkDirScanner.isHangProne(curPath) {
+                guard let entries = BulkDirScanner.workerEntries(atPath: curPath, scratch: scratch) else { continue }
+                buildResult(forEntries: entries, parentPath: curPath, allowedDevices: allowedDevices, into: &result)
+            } else {
+                BulkDirScanner.withRawBREntries(atPath: curPath, scratch: scratch) { buf in
+                    buildResult(forBREntries: buf, parentPath: curPath, allowedDevices: allowedDevices, into: &result)
+                }
+            }
+
+            let curHasSlash = curPath.hasSuffix("/")
+            result.nameBytes.withUnsafeBufferPointer { nameBuf in
+                let base = nameBuf.baseAddress ?? UnsafePointer<UInt8>(bitPattern: 1)!
+                for entry in result.entries {
+                    if entry.isDirectory && entry.shouldDescend {
+                        let nameStr = String(decoding: UnsafeBufferPointer(start: base + entry.nameOffset, count: entry.nameLength), as: UTF8.self)
+                        if let oldIdx = existingDirs[nameStr],
+                           arena.modTime(at: oldIdx) != 0,
+                           arena.modTime(at: oldIdx) == entry.modTime,
+                           arena.kind(at: oldIdx) == entry.kind {
+                            arena.relinkChild(oldIdx, under: curIdx)
+                            continue
+                        }
+                        let newIdx = arena.appendNode(
+                            parent: curIdx, namePtr: base + entry.nameOffset, nameLen: entry.nameLength,
+                            isDirectory: true, size: 0, kind: entry.kind, modTime: entry.modTime
+                        )
+                        let childPath = curHasSlash ? curPath + nameStr : curPath + "/" + nameStr
+                        stack.append((newIdx, childPath))
+                    } else {
+                        _ = arena.appendNode(
+                            parent: curIdx, namePtr: base + entry.nameOffset, nameLen: entry.nameLength,
+                            isDirectory: entry.isDirectory, size: entry.size, kind: entry.kind, modTime: entry.modTime
+                        )
+                    }
+                }
+            }
         }
     }
 }

@@ -267,17 +267,24 @@ enum BulkDirScanner {
     /// (zero `[EntryInfo]` / `String` allocation).
     static func withRawBREntries<T>(atPath path: String, scratch: BulkScratch,
                                     _ body: (UnsafeBufferPointer<BREntry>) -> T) -> T {
+        path.withCString { cPath in
+            withRawBREntries(atCPath: cPath, scratch: scratch, body)
+        }
+    }
+
+    static func withRawBREntries<T>(atCPath cPath: UnsafePointer<CChar>, scratch: BulkScratch,
+                                    _ body: (UnsafeBufferPointer<BREntry>) -> T) -> T {
         var dirBuf = BRDirBuffer()
         let cEntries = scratch.entryBuffer
         var count = br_scan_directory_all(
-            path,
+            cPath,
             cEntries.baseAddress, Int32(BulkScratch.entryCapacity),
             scratch.readBuffer, Int32(BulkScratch.readBufferBytes),
             &dirBuf
         )
         if count < 0 {
             count = br_scan_directory_fallback(
-                path,
+                cPath,
                 cEntries.baseAddress, Int32(BulkScratch.entryCapacity),
                 &dirBuf
             )
