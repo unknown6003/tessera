@@ -48,6 +48,37 @@ enum LargeOldFiles {
         let minSize = query.minSizeBytes
         let kindFilter = query.kind
 
+        if let arena = root.arena {
+            var matches: [(idx: Int32, size: Int64)] = []
+            var stack: [Int32] = [root.arenaIndex]
+            while let idx = stack.popLast() {
+                var c = arena.firstChildIdx(at: idx)
+                while c >= 0 {
+                    if !arena.isDeleted(at: c), !arena.isSynthetic(at: c) {
+                        if arena.isDirectory(at: c) && arena.kind(at: c) != .package {
+                            stack.append(c)
+                        } else {
+                            let sz = arena.size(at: c)
+                            if let minSize, sz < minSize { c = arena.nextSiblingIdx(at: c); continue }
+                            if let cutoffNanos {
+                                let mt = arena.modTime(at: c)
+                                if mt == 0 || mt > cutoffNanos { c = arena.nextSiblingIdx(at: c); continue }
+                            }
+                            if let kindFilter {
+                                let k = arena.kind(at: c) == .package ? FileKind.app : FileKind.classify(filename: arena.name(at: c))
+                                if k != kindFilter { c = arena.nextSiblingIdx(at: c); continue }
+                            }
+                            matches.append((c, sz))
+                        }
+                    }
+                    c = arena.nextSiblingIdx(at: c)
+                }
+            }
+            matches.sort { $0.size > $1.size }
+            if matches.count > limit { matches.removeLast(matches.count - limit) }
+            return matches.map { arena.node(at: $0.idx) }
+        }
+
         var matches: [FileNode] = []
         // Iterative pre-order walk; packages are leaves for this tool (the Finder
         // treats them as a single file, and FileKind classifies them as such).

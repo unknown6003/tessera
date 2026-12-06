@@ -88,7 +88,10 @@ final class ScanViewModel: ObservableObject {
         // modtime) are skipped, and any directory whose contents changed — including
         // via deletions the user just made — has a new modtime, so it's re-scanned
         // for fresh sizes.
-        let cache = scanCache[volumeURL]?.rootNode ?? (volumeURL == scannedURL ? rootNode : nil)
+        let rawCache = scanCache[volumeURL]?.rootNode ?? (volumeURL == scannedURL ? rootNode : nil)
+        // Skip incremental cache for very large trees (>1M nodes) so we never hold
+        // two full-disk trees + a directory path map in memory simultaneously.
+        let cache = (rawCache?.totalArenaNodes ?? 0) <= 1_000_000 ? rawCache : nil
         // The local reference above is all the incremental scanner needs. Do not
         // retain a second root for the same source in the LRU while rebuilding it;
         // reused subtrees already stay alive through `cache`.
@@ -206,6 +209,7 @@ final class ScanViewModel: ObservableObject {
     /// to it without re-scanning. No-op mid-scan or before the first scan.
     private func saveCurrentToCache() {
         guard let root = rootNode, let url = scannedURL, !isScanning else { return }
+        guard root.totalArenaNodes <= 1_000_000 else { return }
         scanCache[url] = CachedScan(
             rootNode: root, currentRoot: currentRoot, cleanupReport: cleanupReport,
             duplicateGroups: duplicateGroups,

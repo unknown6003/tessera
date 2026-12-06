@@ -30,8 +30,34 @@ uint64_t br_get_close_ns(void);
 /// Fills `entries` with up to `maxEntries` results.
 /// `readbuf`/`readbuf_len` is a caller-owned scratch buffer for the kernel
 /// listing (reused across directories so there is no per-call allocation); it
-/// must be at least a few KB — 256 KB or more is recommended for few syscalls.
+/// must be at least a few KB — 128 KB or more is recommended for few syscalls.
 /// Returns the number of entries written, or -1 on error (caller should fall back to readdir).
 /// A return value equal to `maxEntries` may indicate truncation.
 int br_scan_directory(const char *path, BREntry *entries, int maxEntries,
                       void *readbuf, int readbuf_len);
+
+typedef struct {
+    BREntry *entries;
+    int      count;
+    int      capacity;
+    int      heap_allocated; // 1 if allocated beyond caller's initial buffer
+} BRDirBuffer;
+
+/// Scan `path` using getattrlistbulk without truncating large directories.
+/// Uses `initial_entries` (capacity `initial_cap`) unless the directory has more
+/// entries, in which case it grows a heap buffer. Caller must call
+/// `br_free_dir_buffer(&out_buf)` when done.
+/// Returns entry count on success, or -1 if open/getattrlistbulk failed.
+int br_scan_directory_all(const char *path,
+                          BREntry *initial_entries, int initial_cap,
+                          void *readbuf, int readbuf_len,
+                          BRDirBuffer *out_buf);
+
+/// Fallback directory scan using opendir/readdir + fstatat when getattrlistbulk
+/// is unavailable on the underlying filesystem.
+/// Returns entry count on success, or -1 on error.
+int br_scan_directory_fallback(const char *path,
+                               BREntry *initial_entries, int initial_cap,
+                               BRDirBuffer *out_buf);
+
+void br_free_dir_buffer(BRDirBuffer *buf);

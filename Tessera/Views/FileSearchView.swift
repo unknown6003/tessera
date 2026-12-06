@@ -233,6 +233,12 @@ struct FileSearchView: View {
         result = nil
         let now = Int64(Date().timeIntervalSince1970)
         let filter = FileSearchParser.parse(trimmed)
+        if root.arena != nil {
+            let nodes = FileSearch.find(root: root, filter: filter, nowEpochSeconds: now)
+            result = SearchResult(query: trimmed, filter: filter, nodes: nodes)
+            isSearching = false
+            return
+        }
         // Snapshot the candidate leaves here on the main actor, before handing them
         // to the background filter pass — the background must never walk
         // `FileNode.children` while the collector delete flow can mutate the same

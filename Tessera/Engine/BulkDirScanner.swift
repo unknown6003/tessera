@@ -39,12 +39,11 @@ private let packageExtensions: Set<String> = [
 /// for each of a million directories. One instance per worker; never shared
 /// between threads concurrently.
 final class BulkScratch {
-    /// Max entries returned per directory before falling back to readdir+lstat.
-    /// Almost all directories are far smaller; the few that aren't are rare
-    /// enough that the slow fallback is acceptable.
-    static let entryCapacity = 8192
-    /// Kernel listing buffer for getattrlistbulk. Larger = fewer syscalls.
-    static let readBufferBytes = 512 * 1024
+    /// Initial per-worker entry buffer capacity; `br_scan_directory_all` grows
+    /// dynamically on heap only for rare directories with more entries.
+    static let entryCapacity = 2048
+    /// Kernel listing buffer for getattrlistbulk. 128 KB fits ~1500+ entries per syscall.
+    static let readBufferBytes = 128 * 1024
 
     let entryBuffer: UnsafeMutableBufferPointer<BREntry>
     let readBuffer: UnsafeMutableRawPointer
@@ -57,6 +56,32 @@ final class BulkScratch {
     deinit {
         entryBuffer.deallocate()
         readBuffer.deallocate()
+    }
+}
+
+/// Small thread-safe pool of `BulkScratch` instances for the cloud/deadline path
+/// so scanning Mobile Documents / CloudStorage never allocates a fresh scratch
+/// buffer per directory.
+private enum ScratchPool {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var pool: [BulkScratch] = []
+
+    static func withScratch<T>(_ body: (BulkScratch) -> T) -> T {
+        let scratch: BulkScratch
+        lock.lock()
+        if let s = pool.popLast() {
+            scratch = s
+        } else {
+            scratch = BulkScratch()
+        }
+        lock.unlock()
+
+        defer {
+            lock.lock()
+            if pool.count < 16 { pool.append(scratch) }
+            lock.unlock()
+        }
+        return body(scratch)
     }
 }
 
@@ -116,7 +141,7 @@ enum BulkDirScanner {
     /// devices are excluded by the scanner's mount-boundary gate), so they must
     /// not pay for the sacrificial-thread guard — that overhead, multiplied over
     /// millions of directories, is what made full-disk scans crawl.
-    private static func isHangProne(_ path: String) -> Bool {
+    static func isHangProne(_ path: String) -> Bool {
         path.contains("/Mobile Documents") || path.contains("/Library/CloudStorage")
     }
 
@@ -160,13 +185,13 @@ enum BulkDirScanner {
     /// pool: the deadline path blocks the calling thread while it waits.
     static func workerEntries(atPath path: String, scratch: BulkScratch) -> [EntryInfo]? {
         if seamsActive {
-            let timeout = _timeoutSecondsOverride ?? (isHangProne(path) ? 10 : 5)
+            let timeout = _timeoutSecondsOverride ?? (isHangProne(path) ? 2 : 5)
             return entriesWithDeadline(atPath: path, timeoutSeconds: timeout)
         }
         if isHangProne(path) {
             // Cloud/FileProvider dir: run on a sacrificial thread with its own
-            // buffers (can't reuse this worker's scratch across that boundary).
-            return entriesWithDeadline(atPath: path, timeoutSeconds: 10)
+            // pooled buffers.
+            return entriesWithDeadline(atPath: path, timeoutSeconds: 2)
         }
         return entries(atPath: path, scratch: scratch)
     }
@@ -183,7 +208,7 @@ enum BulkDirScanner {
         let sem = DispatchSemaphore(value: 0)
         let box = ResultBox()
         DispatchQueue.global(qos: .utility).async {
-            box.value = entries(atPath: path)
+            box.value = ScratchPool.withScratch { entries(atPath: path, scratch: $0) }
             sem.signal()
         }
         if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
@@ -192,19 +217,27 @@ enum BulkDirScanner {
         return box.value
     }
 
-    /// Treat package directories (.app, .framework, …) as leaf "directories the user
-    /// thinks of as files" only at presentation level; the scanner must still descend
-    /// into them to measure their size, so they are reported as `.directory` here and
-    /// flagged via `isPackageName`.
+    /// Zero-allocation package extension check (avoids `NSString` bridging on
+    /// every directory entry).
     static func isPackageName(_ name: String) -> Bool {
-        packageExtensions.contains((name as NSString).pathExtension.lowercased())
+        let utf8 = name.utf8
+        guard let dot = utf8.lastIndex(of: UInt8(ascii: ".")) else { return false }
+        let afterDot = utf8.index(after: dot)
+        guard afterDot < utf8.endIndex else { return false }
+        let extLen = utf8.distance(from: afterDot, to: utf8.endIndex)
+        guard extLen >= 3 && extLen <= 15 else { return false }
+        let ext = String(decoding: utf8[afterDot...], as: UTF8.self)
+        // Fast ASCII lowercase only when needed
+        for b in ext.utf8 where b >= 65 && b <= 90 {
+            return packageExtensions.contains(ext.lowercased())
+        }
+        return packageExtensions.contains(ext)
     }
 
     /// Convenience for callers without a reusable scratch (tests, the cloud
-    /// deadline path). Allocates a one-shot scratch; the hot scan path uses
-    /// `entries(atPath:scratch:)` with a per-worker buffer instead.
+    /// deadline path). Reuses a pooled scratch buffer.
     static func entries(atPath path: String) -> [EntryInfo] {
-        entries(atPath: path, scratch: BulkScratch())
+        ScratchPool.withScratch { entries(atPath: path, scratch: $0) }
     }
 
     static func entries(atPath path: String, scratch: BulkScratch) -> [EntryInfo] {
@@ -218,7 +251,7 @@ enum BulkDirScanner {
         // Test-only dataless hook (see `_testDatalessSuffix`): force the
         // SF_DATALESS bit on any entry whose name matches, so the cloud logic can
         // be exercised without a real online-only mount. Applied uniformly here so
-        // both the C bridge and the FileManager fallback honor it.
+        // both the C bridge and the readdir fallback honor it.
         guard let suffix = _testDatalessSuffix else { return list }
         return list.map { entry in
             guard entry.name.hasSuffix(suffix) else { return entry }
@@ -228,23 +261,45 @@ enum BulkDirScanner {
         }
     }
 
-    private static func rawEntries(atPath path: String, scratch: BulkScratch) -> [EntryInfo] {
-        // getattrlistbulk via C bridge, using the caller's reusable buffers so
-        // there is no per-directory allocation.
+    /// Scan `path` into `BRDirBuffer` using `getattrlistbulk` (growing dynamically
+    /// for huge directories) and falling back to `opendir`/`readdir`+`fstatat` only
+    /// when `getattrlistbulk` fails. Invokes `body` with the raw `BREntry` buffer
+    /// (zero `[EntryInfo]` / `String` allocation).
+    static func withRawBREntries<T>(atPath path: String, scratch: BulkScratch,
+                                    _ body: (UnsafeBufferPointer<BREntry>) -> T) -> T {
+        var dirBuf = BRDirBuffer()
         let cEntries = scratch.entryBuffer
-        let count = br_scan_directory(path, cEntries.baseAddress, Int32(BulkScratch.entryCapacity),
-                                      scratch.readBuffer, Int32(BulkScratch.readBufferBytes))
-        if count >= 0 {
-            // A completely full buffer may mean the directory was truncated;
-            // re-read with the unbounded fallback to avoid silently dropping entries.
-            if Int(count) == BulkScratch.entryCapacity {
-                return fallbackEntries(atPath: path)
-            }
-            return (0 ..< Int(count)).compactMap { swiftEntry(from: cEntries[$0]) }
+        var count = br_scan_directory_all(
+            path,
+            cEntries.baseAddress, Int32(BulkScratch.entryCapacity),
+            scratch.readBuffer, Int32(BulkScratch.readBufferBytes),
+            &dirBuf
+        )
+        if count < 0 {
+            count = br_scan_directory_fallback(
+                path,
+                cEntries.baseAddress, Int32(BulkScratch.entryCapacity),
+                &dirBuf
+            )
         }
+        defer { br_free_dir_buffer(&dirBuf) }
+        guard count > 0, let base = dirBuf.entries else {
+            return body(UnsafeBufferPointer(start: nil, count: 0))
+        }
+        return body(UnsafeBufferPointer(start: base, count: Int(count)))
+    }
 
-        // Fallback: readdir via FileManager + lstat
-        return fallbackEntries(atPath: path)
+    private static func rawEntries(atPath path: String, scratch: BulkScratch) -> [EntryInfo] {
+        withRawBREntries(atPath: path, scratch: scratch) { buf in
+            var out: [EntryInfo] = []
+            out.reserveCapacity(buf.count)
+            for i in 0 ..< buf.count {
+                if let e = swiftEntry(from: buf[i]) {
+                    out.append(e)
+                }
+            }
+            return out
+        }
     }
 
     // MARK: - BREntry → EntryInfo

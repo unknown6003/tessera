@@ -24,6 +24,12 @@ struct ScanProgress: Sendable {
     var dirsScanned: Int = 0
     var dirsDiscovered: Int = 1
     var currentPath: String = ""
+    /// Short display tail (last 2 components, capped at 48 chars) to avoid
+    /// CoreText glyph-cache bloat on rapidly changing 150-char paths during scans.
+    var shortCurrentPath: String {
+        guard currentPath.count > 48 else { return currentPath }
+        return "…" + currentPath.suffix(47)
+    }
     /// The volume's used-bytes figure, when scanning a whole volume (0 otherwise).
     /// Used as the denominator for an honest, bytes-based progress fraction.
     var volumeUsedTotal: Int64 = 0
@@ -102,7 +108,8 @@ struct FileScanner: Sendable {
         let isVolumeRoot = (try? url.resourceValues(forKeys: [.isVolumeKey]))?.isVolume ?? (rootPath == "/")
 
         let rootName = url.lastPathComponent.isEmpty ? rootPath : url.lastPathComponent
-        let rootNode = FileNode(url: url, name: rootName, isDirectory: true, size: 0)
+        let arena = TreeArena(rootURL: url, rootName: rootName)
+        let rootNode = arena.node(at: 0)
 
         var progress = ScanProgress(currentPath: rootPath)
         // Only use the volume-bytes denominator for a true volume scan; for a
@@ -110,8 +117,8 @@ struct FileScanner: Sendable {
         progress.volumeUsedTotal = isVolumeRoot ? volumeUsed : 0
 
         let coordinator = ScanCoordinator(
+            arena: arena,
             rootNode: rootNode,
-            rootWork: DirWork(path: rootPath, node: rootNode),
             allowedDevices: allowedDevices,
             cacheMap: cacheMap,
             volumeUsed: volumeUsed,
@@ -131,48 +138,65 @@ struct FileScanner: Sendable {
 
     // MARK: Work units
 
-    private struct DirWork: Sendable {
-        let path: String
-        let node: FileNode
-    }
-
-    private struct HardlinkCandidate {
+    private struct HardlinkRef {
         let device: UInt32
         let inode: UInt64
-        let node: FileNode
+        let childOffset: Int  // index into DirResult.entries
     }
 
-    /// (device, inode) identity — inode numbers are only unique within a device,
-    /// so dedup must key on both to avoid collisions across volumes/firmlinks.
-    private struct DevIno: Hashable {
-        let device: UInt32
-        let inode: UInt64
+    /// Compact intermediate entry built off-lock from either `[EntryInfo]` or `BREntry`
+    /// and flushed into `TreeArena` under the coordinator lock.
+    private struct CompactEntry {
+        let nameOffset: Int
+        let nameLength: Int
+        let isDirectory: Bool
+        let size: Int64
+        let kind: FileNode.Kind
+        let modTime: Int64
+        let shouldDescend: Bool
+        let cachedSubtree: FileNode? // non-nil when reusing an unchanged cached subtree
     }
 
     /// Per-directory enumeration result, computed on a worker before the worker
-    /// takes the shared lock to merge it.
+    /// takes the shared lock to merge it into `TreeArena`. Reused across directories.
     private struct DirResult {
-        var children: [FileNode] = []
-        var subdirs: [DirWork] = []
+        var entries: [CompactEntry] = []
+        var nameBytes: [UInt8] = []
         var fileCount = 0
         var bytes: Int64 = 0
-        var hardlinks: [HardlinkCandidate] = []
+        var hardlinks: [HardlinkRef] = []
         /// Count of cached subtrees reused unchanged (incremental re-scan).
         var reusedDirs = 0
+
+        mutating func reset() {
+            if entries.capacity > 4096 { entries = [] } else { entries.removeAll(keepingCapacity: true) }
+            if nameBytes.capacity > 65536 { nameBytes = [] } else { nameBytes.removeAll(keepingCapacity: true) }
+            if hardlinks.capacity > 512 { hardlinks = [] } else { hardlinks.removeAll(keepingCapacity: true) }
+            fileCount = 0
+            bytes = 0
+            reusedDirs = 0
+        }
     }
 
     // MARK: Per-directory node construction (shared hot path)
 
-    /// Turn one directory's raw listing into child nodes + sub-work. This is the
-    /// per-entry hot path the entire scan multiplies over (millions of entries),
-    /// so it is the single most important thing to keep cheap. The parallel pool
-    /// and the single-threaded `scanSerial` driver both call it, so any speedup
-    /// here lifts both.
+    private static func appendName(_ name: String, to result: inout DirResult) -> (offset: Int, length: Int) {
+        let off = result.nameBytes.count
+        var copy = name
+        copy.withUTF8 { buf in
+            result.nameBytes.append(contentsOf: buf)
+        }
+        return (off, result.nameBytes.count - off)
+    }
+
+    /// Build `DirResult` from `[EntryInfo]` (used for cloud-guarded dirs & test seams).
     private static func buildResult(forEntries entries: [EntryInfo], parentPath: String,
                                     allowedDevices: Set<UInt32>,
-                                    cacheMap: [String: FileNode]? = nil) -> DirResult {
-        var result = DirResult()
-        result.children.reserveCapacity(entries.count)
+                                    cacheMap: [String: FileNode]? = nil,
+                                    into result: inout DirResult) {
+        result.reset()
+        result.entries.reserveCapacity(entries.count)
+        let checkSkipped = (parentPath == "/" || parentPath == "/System")
         let parentHasSlash = parentPath.hasSuffix("/")
 
         for entry in entries {
@@ -181,74 +205,221 @@ struct FileScanner: Sendable {
                 continue
 
             case .directory:
-                let childPath = parentHasSlash ? parentPath + entry.name
-                                               : parentPath + "/" + entry.name
-
-                // Hazardous well-known mounts (other volumes, network shares, /dev)
-                // and any entry on a different device are not descended. A volume
-                // mounted INSIDE the tree (e.g. a Simulator runtime under
-                // /Library/Developer/CoreSimulator) is reported by its parent with
-                // the parent's device, so it survives this guard as an empty node —
-                // it's later reclassified and sized from the mount table by
-                // `attachCrossMounts`, turning otherwise-invisible "hidden" space
-                // into something the user can see and reclaim.
-                if skippedPaths.contains(childPath) { continue }
+                if checkSkipped {
+                    let childPath = parentHasSlash ? parentPath + entry.name
+                                                   : parentPath + "/" + entry.name
+                    if skippedPaths.contains(childPath) { continue }
+                }
                 guard allowedDevices.contains(entry.device) else { continue }
 
-                // Dataless (online-only) directory placeholder: descending would
-                // force a slow provider round-trip, and its contents occupy ~0
-                // local disk. The dataless flag came from the PARENT enumeration,
-                // so we decide WITHOUT opening the child → no hang. Represent it
-                // as a boundary node and do NOT enqueue.
                 if entry.isDataless {
-                    let cloudNode = FileNode(name: entry.name,
-                                             isDirectory: true, size: 0, kind: .cloudOnlyStorage)
-                    result.children.append(cloudNode)
+                    let (off, len) = appendName(entry.name, to: &result)
+                    result.entries.append(CompactEntry(
+                        nameOffset: off, nameLength: len, isDirectory: true,
+                        size: 0, kind: .cloudOnlyStorage, modTime: 0,
+                        shouldDescend: false, cachedSubtree: nil))
                     continue
                 }
 
                 let kind: FileNode.Kind = BulkDirScanner.isPackageName(entry.name) ? .package : .regular
 
-                // Incremental re-scan: if the cached scan has this directory with the
-                // same (non-zero) modtime, its listing is unchanged — reuse the whole
-                // cached subtree (size + children) and DON'T descend, skipping every
-                // getattrlistbulk inside it.
-                if let cached = cacheMap?[childPath],
-                   cached.modTime != 0, cached.modTime == entry.modTime,
-                   cached.isDirectory, cached.kind == kind {
-                    result.children.append(cached)
-                    result.reusedDirs += 1
-                    continue
+                if let cacheMap {
+                    let childPath = parentHasSlash ? parentPath + entry.name : parentPath + "/" + entry.name
+                    if let cached = cacheMap[childPath],
+                       cached.modTime != 0, cached.modTime == entry.modTime,
+                       cached.isDirectory, cached.kind == kind {
+                        let (off, len) = appendName(entry.name, to: &result)
+                        result.entries.append(CompactEntry(
+                            nameOffset: off, nameLength: len, isDirectory: true,
+                            size: cached.size, kind: kind, modTime: entry.modTime,
+                            shouldDescend: false, cachedSubtree: cached))
+                        result.reusedDirs += 1
+                        continue
+                    }
                 }
 
-                let childNode = FileNode(name: entry.name, isDirectory: true, size: 0,
-                                         kind: kind, modTime: entry.modTime)
-                result.children.append(childNode)
-                result.subdirs.append(DirWork(path: childPath, node: childNode))
+                let (off, len) = appendName(entry.name, to: &result)
+                result.entries.append(CompactEntry(
+                    nameOffset: off, nameLength: len, isDirectory: true,
+                    size: 0, kind: kind, modTime: entry.modTime,
+                    shouldDescend: true, cachedSubtree: nil))
 
             case .file:
-                // Dataless (online-only) file: not materialized, ~0 local disk.
-                // Skip entirely — no node, no bytes, not counted.
                 if entry.isDataless { continue }
-                // Carry the file's mtime (already read by the bulk syscall — no extra
-                // cost) so age-based cleanup ("older than 6 months") works per file.
-                let childNode = FileNode(name: entry.name, isDirectory: false,
-                                         size: entry.allocatedSize, modTime: entry.modTime)
-                result.children.append(childNode)
+                let (off, len) = appendName(entry.name, to: &result)
+                let idx = result.entries.count
+                result.entries.append(CompactEntry(
+                    nameOffset: off, nameLength: len, isDirectory: false,
+                    size: entry.allocatedSize, kind: .regular, modTime: entry.modTime,
+                    shouldDescend: false, cachedSubtree: nil))
                 if entry.linkCount > 1, entry.inode > 0 {
-                    result.hardlinks.append(HardlinkCandidate(device: entry.device, inode: entry.inode, node: childNode))
+                    result.hardlinks.append(HardlinkRef(device: entry.device, inode: entry.inode, childOffset: idx))
                 }
                 result.fileCount += 1
                 result.bytes += entry.allocatedSize
             }
         }
-        return result
+    }
+
+    /// Zero-`EntryInfo`, zero-`String`-for-files fast path directly from `BREntry` buffer.
+    private static func buildResult(forBREntries buf: UnsafeBufferPointer<BREntry>, parentPath: String,
+                                    allowedDevices: Set<UInt32>,
+                                    cacheMap: [String: FileNode]? = nil,
+                                    into result: inout DirResult) {
+        result.reset()
+        result.entries.reserveCapacity(buf.count)
+        let checkSkipped = (parentPath == "/" || parentPath == "/System")
+        let parentHasSlash = parentPath.hasSuffix("/")
+        let datalessMask: UInt32 = 0x40000000
+        let testDatalessSuffix = BulkDirScanner._testDatalessSuffix
+
+        for i in 0 ..< buf.count {
+            var c = buf[i]
+            let ctype = c.type
+            if ctype == UInt32(BR_TYPE_LNK) || (ctype != UInt32(BR_TYPE_DIR) && ctype != UInt32(BR_TYPE_REG)) {
+                continue
+            }
+
+            let (nameLen, isTestDataless) = withUnsafeBytes(of: &c.name) { raw -> (Int, Bool) in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return (0, false) }
+                var len = 0
+                while len < 256 && base[len] != 0 { len += 1 }
+                guard len > 0 else { return (0, false) }
+                result.nameBytes.append(contentsOf: UnsafeBufferPointer(start: base, count: len))
+                var testDL = false
+                if let suffix = testDatalessSuffix {
+                    let s = String(decoding: UnsafeBufferPointer(start: base, count: len), as: UTF8.self)
+                    testDL = s.hasSuffix(suffix)
+                }
+                return (len, testDL)
+            }
+            guard nameLen > 0 else { continue }
+            let nameOff = result.nameBytes.count - nameLen
+            let isDataless = (c.flags & datalessMask) != 0 || isTestDataless
+
+            if ctype == UInt32(BR_TYPE_DIR) {
+                guard allowedDevices.contains(c.devid) else {
+                    result.nameBytes.removeLast(nameLen)
+                    continue
+                }
+                if checkSkipped || cacheMap != nil {
+                    let nameStr = String(decoding: result.nameBytes[nameOff ..< nameOff + nameLen], as: UTF8.self)
+                    let childPath = parentHasSlash ? parentPath + nameStr : parentPath + "/" + nameStr
+                    if checkSkipped && skippedPaths.contains(childPath) {
+                        result.nameBytes.removeLast(nameLen)
+                        continue
+                    }
+                    if !isDataless, let cacheMap, let cached = cacheMap[childPath] {
+                        let kind: FileNode.Kind = BulkDirScanner.isPackageName(nameStr) ? .package : .regular
+                        if cached.modTime != 0, cached.modTime == c.mod_time,
+                           cached.isDirectory, cached.kind == kind {
+                            result.entries.append(CompactEntry(
+                                nameOffset: nameOff, nameLength: nameLen, isDirectory: true,
+                                size: cached.size, kind: kind, modTime: c.mod_time,
+                                shouldDescend: false, cachedSubtree: cached))
+                            result.reusedDirs += 1
+                            continue
+                        }
+                    }
+                }
+
+                if isDataless {
+                    result.entries.append(CompactEntry(
+                        nameOffset: nameOff, nameLength: nameLen, isDirectory: true,
+                        size: 0, kind: .cloudOnlyStorage, modTime: 0,
+                        shouldDescend: false, cachedSubtree: nil))
+                    continue
+                }
+
+                // Only decode String for package check if name contains '.'
+                var kind: FileNode.Kind = .regular
+                if result.nameBytes[nameOff ..< nameOff + nameLen].contains(UInt8(ascii: ".")) {
+                    let nameStr = String(decoding: result.nameBytes[nameOff ..< nameOff + nameLen], as: UTF8.self)
+                    if BulkDirScanner.isPackageName(nameStr) { kind = .package }
+                }
+
+                result.entries.append(CompactEntry(
+                    nameOffset: nameOff, nameLength: nameLen, isDirectory: true,
+                    size: 0, kind: kind, modTime: c.mod_time,
+                    shouldDescend: true, cachedSubtree: nil))
+            } else {
+                if isDataless {
+                    result.nameBytes.removeLast(nameLen)
+                    continue
+                }
+                let idx = result.entries.count
+                result.entries.append(CompactEntry(
+                    nameOffset: nameOff, nameLength: nameLen, isDirectory: false,
+                    size: c.alloc_size, kind: .regular, modTime: c.mod_time,
+                    shouldDescend: false, cachedSubtree: nil))
+                if c.nlink > 1, c.inode > 0 {
+                    result.hardlinks.append(HardlinkRef(device: c.devid, inode: c.inode, childOffset: idx))
+                }
+                result.fileCount += 1
+                result.bytes += c.alloc_size
+            }
+        }
+    }
+
+    /// Flush a `DirResult` into `arena` under the coordinator lock and return
+    /// `(subdirIndices, hardlinkNodeIndices)`.
+    private static func flushResult(_ result: DirResult, into arena: TreeArena, parentIdx: Int32)
+        -> (subdirs: [Int32], hardlinks: [(device: UInt32, inode: UInt64, nodeIndex: Int32)])
+    {
+        var subdirs: [Int32] = []
+        var createdIndices: [Int32] = []
+        createdIndices.reserveCapacity(result.entries.count)
+
+        result.nameBytes.withUnsafeBufferPointer { nameBuf in
+            let base = nameBuf.baseAddress ?? UnsafePointer<UInt8>(bitPattern: 1)!
+            for entry in result.entries {
+                let childIdx = arena.appendNode(
+                    parent: parentIdx,
+                    namePtr: base + entry.nameOffset,
+                    nameLen: entry.nameLength,
+                    isDirectory: entry.isDirectory,
+                    size: entry.size,
+                    kind: entry.kind,
+                    modTime: entry.modTime
+                )
+                createdIndices.append(childIdx)
+                if entry.shouldDescend {
+                    subdirs.append(childIdx)
+                } else if let cached = entry.cachedSubtree {
+                    copyCachedChildren(of: cached, into: arena, parentIdx: childIdx)
+                }
+            }
+        }
+
+        var hardlinks: [(device: UInt32, inode: UInt64, nodeIndex: Int32)] = []
+        hardlinks.reserveCapacity(result.hardlinks.count)
+        for ref in result.hardlinks {
+            hardlinks.append((ref.device, ref.inode, createdIndices[ref.childOffset]))
+        }
+        return (subdirs, hardlinks)
+    }
+
+    private static func copyCachedChildren(of cached: FileNode, into arena: TreeArena, parentIdx: Int32) {
+        var stack: [(source: FileNode, targetIdx: Int32)] = [(cached, parentIdx)]
+        while let (src, dstIdx) = stack.popLast() {
+            for child in src.children where !child.isSynthetic {
+                let cIdx = arena.appendStringNode(
+                    parent: dstIdx,
+                    name: child.name,
+                    isDirectory: child.isDirectory,
+                    size: child.size,
+                    kind: child.kind,
+                    modTime: child.modTime
+                )
+                if child.isDirectory && child.kind != .cloudOnlyStorage && child.kind != .crossVolume {
+                    stack.append((child, cIdx))
+                }
+            }
+        }
     }
 
     /// Build a path → directory-node map from a prior scan tree, for incremental
-    /// re-scan lookups. Paths are built by cheap string concatenation (not the
-    /// CFURL-based `node.url`). Synthetic nodes (hidden space, cross-volume, cloud)
-    /// are excluded so they're always re-evaluated.
+    /// re-scan lookups.
     static func buildCacheMap(_ root: FileNode) -> [String: FileNode] {
         var map: [String: FileNode] = [:]
         var stack: [(node: FileNode, path: String)] = [(root, root.url.path)]
@@ -268,58 +439,62 @@ struct FileScanner: Sendable {
         var dirs = 0
         var files = 0
         var bytes: Int64 = 0
-        /// Time enumerating directories (getattrlistbulk syscall + decode).
         var enumerateNanos: UInt64 = 0
-        /// Time building child FileNodes from each listing (pure CPU).
         var buildNanos: UInt64 = 0
-        /// Time aggregating directory sizes over the finished tree.
         var recomputeNanos: UInt64 = 0
-        /// Per-syscall split (from the C bridge's opt-in timing).
         var openNanos: UInt64 = 0
         var bulkNanos: UInt64 = 0
         var closeNanos: UInt64 = 0
-        /// Thread CPU time consumed across the enumerate loop. Compared to wall
-        /// time it reveals CPU-bound (≈ wall) vs I/O-blocked (≪ wall).
         var cpuNanos: UInt64 = 0
     }
 
-    /// Single-threaded depth-first scan: no locks, no dispatch, no watchdog.
-    /// This is the unit the parallel pool multiplies, and the baseline we tune
-    /// to drive per-entry CPU cost to the floor before relying on parallelism.
     @discardableResult
     static func scanSerial(url: URL) -> (root: FileNode, stats: SerialScanStats) {
         let rootPath = url.path
         let allowedDevices = Self.allowedDevices(forRoot: rootPath)
         let rootName = url.lastPathComponent.isEmpty ? rootPath : url.lastPathComponent
-        let root = FileNode(url: url, name: rootName, isDirectory: true, size: 0)
+        let arena = TreeArena(rootURL: url, rootName: rootName)
+        let root = arena.node(at: 0)
 
-        var stack: [DirWork] = [DirWork(path: rootPath, node: root)]
+        var stack: [Int32] = [0]
         var stats = SerialScanStats()
         let scratch = BulkScratch()
+        var result = DirResult()
 
-        // Single-threaded, so the C bridge's global syscall timers are race-free.
         br_set_timing(1)
         var cpu0 = timespec()
         clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0)
 
-        while let work = stack.popLast() {
+        while let nodeIdx = stack.popLast() {
+            let path = arena.path(at: nodeIdx)
             let t0 = DispatchTime.now().uptimeNanoseconds
-            guard let entries = BulkDirScanner.workerEntries(atPath: work.path, scratch: scratch) else { continue }
-            let t1 = DispatchTime.now().uptimeNanoseconds
-            let result = buildResult(forEntries: entries, parentPath: work.path,
-                                     allowedDevices: allowedDevices)
-            let t2 = DispatchTime.now().uptimeNanoseconds
-            work.node.setChildren(result.children)
-            stack.append(contentsOf: result.subdirs)
+            if BulkDirScanner.seamsActive || BulkDirScanner.isHangProne(path) {
+                guard let entries = BulkDirScanner.workerEntries(atPath: path, scratch: scratch) else { continue }
+                let t1 = DispatchTime.now().uptimeNanoseconds
+                stats.enumerateNanos &+= t1 &- t0
+                buildResult(forEntries: entries, parentPath: path, allowedDevices: allowedDevices, into: &result)
+                let t2 = DispatchTime.now().uptimeNanoseconds
+                let flushed = flushResult(result, into: arena, parentIdx: nodeIdx)
+                stack.append(contentsOf: flushed.subdirs)
+                stats.buildNanos &+= t2 &- t1
+            } else {
+                BulkDirScanner.withRawBREntries(atPath: path, scratch: scratch) { buf in
+                    let t1 = DispatchTime.now().uptimeNanoseconds
+                    stats.enumerateNanos &+= t1 &- t0
+                    buildResult(forBREntries: buf, parentPath: path, allowedDevices: allowedDevices, into: &result)
+                    let t2 = DispatchTime.now().uptimeNanoseconds
+                    stats.buildNanos &+= t2 &- t1
+                }
+                let flushed = flushResult(result, into: arena, parentIdx: nodeIdx)
+                stack.append(contentsOf: flushed.subdirs)
+            }
             stats.dirs += 1
             stats.files += result.fileCount
             stats.bytes += result.bytes
-            stats.enumerateNanos &+= t1 &- t0
-            stats.buildNanos &+= t2 &- t1
         }
 
         let tr = DispatchTime.now().uptimeNanoseconds
-        root.recomputeDirectorySizes()
+        arena.recomputeDirectorySizes()
         stats.recomputeNanos = DispatchTime.now().uptimeNanoseconds &- tr
 
         var cpu1 = timespec()
@@ -346,11 +521,16 @@ struct FileScanner: Sendable {
     /// `pending += childDirCount; pending -= 1`. When `pending` hits 0 the whole
     /// tree is done. A watchdog force-finishes if progress stalls on an
     /// uninterruptible syscall, so the scan ALWAYS terminates.
+    private struct DevIno: Hashable {
+        let device: UInt32
+        let inode: UInt64
+    }
+
     private final class ScanCoordinator: @unchecked Sendable {
         private let cond = NSCondition()
 
         // Shared mutable state — guarded by `cond`.
-        private var queue: [DirWork] = []
+        private var queue: [Int32] = []
         private var pending = 1            // the root
         private var cancelled = false
         private var finished = false       // continuation resumed (single-resume guard)
@@ -367,6 +547,7 @@ struct FileScanner: Sendable {
         private var lastAdvanceAt = DispatchTime.now()
 
         // Immutable config.
+        private let arena: TreeArena
         private let rootNode: FileNode
         private let allowedDevices: Set<UInt32>
         private let cacheMap: [String: FileNode]?
@@ -377,16 +558,17 @@ struct FileScanner: Sendable {
 
         // Progress throttling (guarded by `cond`).
         private var lastReport = DispatchTime.now()
-        private static let progressIntervalNanos: UInt64 = 80_000_000   // 80 ms
+        private static let progressIntervalNanos: UInt64 = 250_000_000  // 250 ms
         private static let stallTimeoutSeconds: Double = 60
 
         private var continuation: CheckedContinuation<FileNode, Error>?
         private var watchdog: DispatchSourceTimer?
 
-        init(rootNode: FileNode, rootWork: DirWork, allowedDevices: Set<UInt32>,
+        init(arena: TreeArena, rootNode: FileNode, allowedDevices: Set<UInt32>,
              cacheMap: [String: FileNode]?,
              volumeUsed: Int64, isVolumeRoot: Bool, progress: ScanProgress,
              onProgress: @escaping @Sendable (ScanProgress) -> Void) {
+            self.arena = arena
             self.rootNode = rootNode
             self.allowedDevices = allowedDevices
             self.cacheMap = cacheMap
@@ -394,7 +576,7 @@ struct FileScanner: Sendable {
             self.isVolumeRoot = isVolumeRoot
             self.onProgress = onProgress
             self.progress = progress
-            self.queue = [rootWork]
+            self.queue = [0]
             if let override = ProcessInfo.processInfo.environment["SO_SCAN_WORKERS"],
                let n = Int(override), n > 0 {
                 self.workerCount = n
@@ -444,8 +626,9 @@ struct FileScanner: Sendable {
         // MARK: Worker loop
 
         private func workerLoop() {
-            // One reusable buffer set per worker, for its whole lifetime.
+            // One reusable buffer set and DirResult per worker, for its whole lifetime.
             let scratch = BulkScratch()
+            var result = DirResult()
             while true {
                 cond.lock()
                 // Wait for work, cancellation, or completion.
@@ -454,8 +637,6 @@ struct FileScanner: Sendable {
                 }
                 if cancelled {
                     cond.unlock()
-                    // First worker to observe cancellation resumes the continuation;
-                    // the single-resume guard makes redundant calls harmless.
                     resumeThrowing(CancellationError())
                     return
                 }
@@ -464,43 +645,18 @@ struct FileScanner: Sendable {
                     return
                 }
                 if queue.isEmpty {
-                    // pending == 0 → tree complete. Wake siblings and exit.
                     cond.unlock()
                     maybeFinishNormally()
                     return
                 }
-                let work = queue.removeLast()
+                let nodeIdx = queue.removeLast()
+                let path = arena.path(at: nodeIdx)
                 activeWorkers += 1
                 cond.unlock()
 
-                // Drain per directory. Each worker runs the whole scan inside a
-                // single libdispatch block, whose autorelease pool empties only when
-                // the block returns — i.e. at scan end. `buildResult` → `isPackageName`
-                // bridges an NSString (`.pathExtension`) per directory entry, so
-                // without an inner pool those temporaries accumulate across every entry
-                // for the entire scan. Pooling per directory keeps scan memory flat.
-                let result = autoreleasepool { enumerate(work, scratch: scratch) }
-
-                // Reserve the right to mutate before touching the tree. A watchdog
-                // timeout can happen while this worker is still enumerating; a
-                // result returning after publication must be discarded.
-                cond.lock()
-                guard !cancelled, !finished else {
-                    activeWorkers -= 1
-                    cond.unlock()
-                    if cancelled { resumeThrowing(CancellationError()) }
-                    return
-                }
-                commitsInProgress += 1
-                cond.unlock()
-
-                // This node remains private until merge. The reservation prevents
-                // watchdog publication during parent wiring without putting this
-                // potentially large loop under the shared queue lock.
-                work.node.setChildren(result.children)
+                enumerate(path: path, scratch: scratch, result: &result)
 
                 cond.lock()
-                commitsInProgress -= 1
                 if cancelled {
                     activeWorkers -= 1
                     cond.broadcast()
@@ -508,67 +664,58 @@ struct FileScanner: Sendable {
                     resumeThrowing(CancellationError())
                     return
                 }
-                // Defensive invariant: the watchdog cannot set `finished` while a
-                // commit is reserved, but never merge into an abandoned tree.
                 if finished {
                     activeWorkers -= 1
                     cond.unlock()
                     return
                 }
-                let progressToEmit = merge(result, for: work)
+                let progressToEmit = merge(result, parentIdx: nodeIdx, path: path)
                 activeWorkers -= 1
                 cond.unlock()
-                // Emit progress only after releasing the lock: `onProgress` is caller-
-                // supplied, so invoking it under `cond` would risk deadlock/priority
-                // inversion if it ever did real work or re-entered the coordinator.
                 if let progressToEmit { onProgress(progressToEmit) }
             }
         }
 
-        /// Enumerate one directory off-lock (the slow part). Returns an empty
-        /// result if the directory blew its deadline (treated as childless but
-        /// counted). The per-entry node construction is shared with the
-        /// single-threaded driver via `FileScanner.buildResult`.
-        private func enumerate(_ work: DirWork, scratch: BulkScratch) -> DirResult {
-            guard let entries = BulkDirScanner.workerEntries(atPath: work.path, scratch: scratch) else {
-                // Dead/stalled directory — skip its contents, still counts as scanned.
-                return DirResult()
+        private func enumerate(path: String, scratch: BulkScratch, result: inout DirResult) {
+            if BulkDirScanner.seamsActive || BulkDirScanner.isHangProne(path) {
+                guard let entries = BulkDirScanner.workerEntries(atPath: path, scratch: scratch) else {
+                    result.reset()
+                    return
+                }
+                FileScanner.buildResult(forEntries: entries, parentPath: path,
+                                        allowedDevices: allowedDevices, cacheMap: cacheMap, into: &result)
+                return
             }
-            return FileScanner.buildResult(forEntries: entries, parentPath: work.path,
-                                           allowedDevices: allowedDevices, cacheMap: cacheMap)
+            BulkDirScanner.withRawBREntries(atPath: path, scratch: scratch) { buf in
+                FileScanner.buildResult(forBREntries: buf, parentPath: path,
+                                        allowedDevices: allowedDevices, cacheMap: cacheMap, into: &result)
+            }
         }
 
-        /// Merge one directory's result under the lock: attach children, enqueue
-        /// subdirs, update pending and progress, and dedup hard links.
-        /// Caller holds `cond`. Returns a progress snapshot to emit *after* the caller
-        /// releases the lock (nil when this tick is throttled), so `onProgress` never
-        /// runs under `cond`.
-        private func merge(_ result: DirResult, for work: DirWork) -> ScanProgress? {
-            // Children were already wired to `work.node` off-lock by the caller.
+        private func merge(_ result: DirResult, parentIdx: Int32, path: String) -> ScanProgress? {
+            let flushed = FileScanner.flushResult(result, into: arena, parentIdx: parentIdx)
 
-            // Enqueue discovered subdirectories and adjust the pending counter:
-            // +childDirCount for what we discovered, -1 for the directory we finished.
-            queue.append(contentsOf: result.subdirs)
-            pending += result.subdirs.count
+            queue.append(contentsOf: flushed.subdirs)
+            pending += flushed.subdirs.count
             pending -= 1
 
             progress.filesScanned += result.fileCount
             progress.bytesFound += result.bytes
             progress.dirsScanned += 1
-            progress.dirsDiscovered += result.subdirs.count
-            progress.currentPath = work.path
+            progress.dirsDiscovered += flushed.subdirs.count
+            progress.currentPath = path
 
             // Hard-link dedup against the shared set (under the lock).
-            for candidate in result.hardlinks {
+            for candidate in flushed.hardlinks {
                 let key = DevIno(device: candidate.device, inode: candidate.inode)
                 if !seenInodes.insert(key).inserted {
-                    progress.bytesFound -= candidate.node.size
-                    candidate.node.overrideSize(0)
+                    progress.bytesFound -= arena.size(at: candidate.nodeIndex)
+                    arena.overrideSize(at: candidate.nodeIndex, 0)
                 }
             }
 
             // Wake workers: either there is fresh work, or the tree just completed.
-            if !result.subdirs.isEmpty || pending == 0 {
+            if !flushed.subdirs.isEmpty || pending == 0 {
                 cond.broadcast()
             }
 
@@ -723,24 +870,33 @@ struct FileScanner: Sendable {
     /// matches what the Finder reports for the volume.
     private static func attachHiddenSpace(to root: FileNode, volumeUsed: Int64, isVolumeRoot: Bool) {
         guard isVolumeRoot, volumeUsed > 0 else { return }
-        // Cross-mounted volumes (Simulator runtimes, mounted images, …) live on
-        // OTHER devices, so their bytes are NOT part of this volume's used total.
-        // Exclude them before computing what the scan couldn't see on this volume,
-        // otherwise hidden space would be undercounted by their size.
         let crossVolumeBytes = totalCrossVolumeBytes(root)
         let scannedOnVolume = max(0, root.size - crossVolumeBytes)
         let hidden = volumeUsed - scannedOnVolume
         guard hidden > hiddenSpaceThreshold else { return }
+        if let arena = root.arena {
+            _ = arena.appendStringNode(parent: root.arenaIndex, name: "Hidden Space",
+                                       isDirectory: false, size: hidden, kind: .hiddenSpace, modTime: 0)
+            arena.overrideSize(at: root.arenaIndex, arena.size(at: root.arenaIndex) + hidden)
+            return
+        }
         let node = FileNode(url: root.url, name: "Hidden Space",
                             isDirectory: false, size: hidden, kind: .hiddenSpace)
         root.setChildren(root.children + [node])
         root.overrideSize(root.size + hidden)
     }
 
-    /// Total size of every cross-mounted-volume node in the tree. These occupy
-    /// space on other devices/containers, so they must be excluded from this
-    /// volume's hidden-space reconciliation.
     private static func totalCrossVolumeBytes(_ root: FileNode) -> Int64 {
+        if let arena = root.arena {
+            var total: Int64 = 0
+            for i in 0 ..< arena.count {
+                let idx = Int32(i)
+                if !arena.isDeleted(at: idx), arena.kind(at: idx) == .crossVolume {
+                    total += arena.size(at: idx)
+                }
+            }
+            return total
+        }
         var total: Int64 = 0
         var stack: [FileNode] = [root]
         while let node = stack.popLast() {
@@ -796,6 +952,22 @@ struct FileScanner: Sendable {
         let mounts = crossMounts(under: rootPath)
         guard !mounts.isEmpty else { return }
         let prefix = rootPath == "/" ? "/" : (rootPath.hasSuffix("/") ? rootPath : rootPath + "/")
+        if let arena = root.arena {
+            for (mountPath, used) in mounts {
+                let relative = String(mountPath.dropFirst(prefix.count))
+                let components = relative.split(separator: "/").map(String.init)
+                guard !components.isEmpty else { continue }
+                var idx: Int32? = root.arenaIndex
+                for name in components {
+                    guard let cur = idx else { break }
+                    idx = arena.findChild(named: name, under: cur)
+                }
+                if let targetIdx = idx {
+                    arena.reclassifyAsCrossVolume(at: targetIdx, size: used)
+                }
+            }
+            return
+        }
         for (mountPath, used) in mounts {
             let relative = String(mountPath.dropFirst(prefix.count))
             let components = relative.split(separator: "/").map(String.init)

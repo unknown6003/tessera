@@ -415,7 +415,7 @@ struct Sidebar: View {
                     Text(formattedProgress)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                    Text(vm.progress.currentPath)
+                    Text(vm.progress.shortCurrentPath)
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)

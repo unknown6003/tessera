@@ -60,7 +60,7 @@ enum DebugAutomation {
             let p = vm.progress
             let elapsed = Date().timeIntervalSince(scanStart)
             let rate = elapsed > 0 ? Int(Double(p.dirsScanned) / elapsed) : 0
-            log("scan finished: root=\(vm.rootNode?.size ?? -1) error=\(vm.errorMessage ?? "none") " +
+            log("scan finished: root=\(vm.rootNode?.size ?? -1) nodes=\(vm.rootNode?.totalArenaNodes ?? 0) mem=\(String(format: "%.1f", physFootprintMB()))MB error=\(vm.errorMessage ?? "none") " +
                 "cancelled=\(vm.scanTaskWasCancelled) dirs \(p.dirsScanned)/\(p.dirsDiscovered) " +
                 "elapsed=\(String(format: "%.2f", elapsed))s rate=\(rate) dirs/s")
             // Cleanup classification is published async after the tree is built;
@@ -95,6 +95,7 @@ enum DebugAutomation {
 
             // Let the wedge sweep-in animation settle
             try? await Task.sleep(for: .milliseconds(1200))
+            log("post-UI settle: mem=\(String(format: "%.1f", physFootprintMB()))MB")
             if let dir = snapshotDir {
                 snapshotKeyWindow(to: dir + "/complete.png")
                 renderSunburst(root: vm.currentRoot, to: dir + "/sunburst.png")
@@ -273,6 +274,18 @@ enum DebugAutomation {
         }
         try? csv.write(toFile: path, atomically: true, encoding: .utf8)
         log("layout dumped: \(path) (\(wedges.count) wedges)")
+    }
+
+    nonisolated private static func physFootprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return -1 }
+        return Double(info.phys_footprint) / (1024 * 1024)
     }
 
     nonisolated private static func log(_ message: String) {

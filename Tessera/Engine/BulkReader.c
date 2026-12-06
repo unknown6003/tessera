@@ -1,4 +1,5 @@
 #include "BulkReader.h"
+#include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
@@ -36,6 +37,126 @@ static inline uint64_t r64(const void *p) { uint64_t v; memcpy(&v, p, 8); return
 static inline int32_t  ri32(const void *p) { int32_t  v; memcpy(&v, p, 4); return v; }
 static inline int64_t  ri64(const void *p) { int64_t  v; memcpy(&v, p, 8); return v; }
 
+static int br_parse_record(const char *ptr, const char *buf_end, const char *buf_start, BREntry *out) {
+    uint32_t reclen = r32(ptr);
+    if (reclen < 24 || ptr + reclen > buf_end) return 0; // stop parsing buffer
+
+    uint32_t ret_common = r32(ptr + 4);
+    uint32_t ret_file   = r32(ptr + 16);
+    const char *field   = ptr + 24;
+
+    out->name[0]    = '\0';
+    out->type       = 0;
+    out->devid      = 0;
+    out->nlink      = 0;
+    out->inode      = 0;
+    out->alloc_size = 0;
+    out->flags      = 0;
+    out->mod_time   = 0;
+
+    if (ret_common & ATTR_CMN_NAME) {
+        int32_t  nameoff = ri32(field);
+        uint32_t namelen = r32(field + 4);
+        const char *namedata = field + nameoff;
+        uint32_t copylen = (namelen > 1) ? namelen - 1 : 0;
+        if (copylen > sizeof(out->name) - 1) copylen = sizeof(out->name) - 1;
+        if (copylen > 0 &&
+            nameoff >= 0 &&
+            namedata >= buf_start && namedata < buf_end &&
+            namedata + copylen <= buf_end) {
+            memcpy(out->name, namedata, copylen);
+            out->name[copylen] = '\0';
+        }
+        field += 8;
+    }
+
+    if (ret_common & ATTR_CMN_DEVID) {
+        out->devid = r32(field);
+        field += 4;
+    }
+
+    if (ret_common & ATTR_CMN_OBJTYPE) {
+        out->type = r32(field);
+        field += 4;
+    }
+
+    if (ret_common & ATTR_CMN_MODTIME) {
+        int64_t sec  = ri64(field);
+        int64_t nsec = ri64(field + 8);
+        out->mod_time = sec * 1000000000LL + nsec;
+        field += 16;
+    }
+
+    if (ret_common & ATTR_CMN_FLAGS) {
+        out->flags = r32(field);
+        field += 4;
+    }
+
+    if (ret_common & ATTR_CMN_FILEID) {
+        out->inode = r64(field);
+        field += 8;
+    }
+
+    if (ret_file & ATTR_FILE_LINKCOUNT) {
+        out->nlink = r32(field);
+        field += 4;
+    }
+
+    if (ret_file & ATTR_FILE_ALLOCSIZE) {
+        out->alloc_size = ri64(field);
+    }
+
+    return (int)reclen;
+}
+
+static inline int br_should_skip_name(const char *name) {
+    if (name[0] == '\0') return 1;
+    if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) return 1;
+    return 0;
+}
+
+static void br_init_attrlist(struct attrlist *alist) {
+    memset(alist, 0, sizeof(*alist));
+    alist->bitmapcount = ATTR_BIT_MAP_COUNT;
+    alist->commonattr = (attrgroup_t)(ATTR_CMN_RETURNED_ATTRS |
+                                      ATTR_CMN_NAME           |
+                                      ATTR_CMN_DEVID          |
+                                      ATTR_CMN_OBJTYPE        |
+                                      ATTR_CMN_MODTIME        |
+                                      ATTR_CMN_FLAGS          |
+                                      ATTR_CMN_FILEID);
+    alist->fileattr = (attrgroup_t)(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE);
+}
+
+static int br_ensure_capacity(BRDirBuffer *buf, int needed) {
+    if (needed <= buf->capacity) return 1;
+    int new_cap = buf->capacity > 0 ? buf->capacity * 2 : 2048;
+    while (new_cap < needed) new_cap *= 2;
+    if (buf->heap_allocated) {
+        BREntry *grown = (BREntry *)realloc(buf->entries, (size_t)new_cap * sizeof(BREntry));
+        if (!grown) return 0;
+        buf->entries = grown;
+    } else {
+        BREntry *heap = (BREntry *)malloc((size_t)new_cap * sizeof(BREntry));
+        if (!heap) return 0;
+        if (buf->count > 0) {
+            memcpy(heap, buf->entries, (size_t)buf->count * sizeof(BREntry));
+        }
+        buf->entries = heap;
+        buf->heap_allocated = 1;
+    }
+    buf->capacity = new_cap;
+    return 1;
+}
+
+void br_free_dir_buffer(BRDirBuffer *buf) {
+    if (buf && buf->heap_allocated && buf->entries) {
+        free(buf->entries);
+        buf->entries = NULL;
+        buf->heap_allocated = 0;
+    }
+}
+
 int br_scan_directory(const char *path, BREntry *out, int maxEntries,
                       void *readbuf, int readbuf_len) {
     if (!readbuf || readbuf_len <= 0) return -1;
@@ -45,21 +166,10 @@ int br_scan_directory(const char *path, BREntry *out, int maxEntries,
     if (fd < 0) return -1;
 
     struct attrlist alist;
-    memset(&alist, 0, sizeof(alist));
-    alist.bitmapcount = ATTR_BIT_MAP_COUNT;
-    // Request returned-attrs first so we can defensively check which fields are present
-    alist.commonattr = (attrgroup_t)(ATTR_CMN_RETURNED_ATTRS |
-                                     ATTR_CMN_NAME           |
-                                     ATTR_CMN_DEVID          |
-                                     ATTR_CMN_OBJTYPE        |
-                                     ATTR_CMN_MODTIME        |
-                                     ATTR_CMN_FLAGS          |
-                                     ATTR_CMN_FILEID);
-    alist.fileattr = (attrgroup_t)(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE);
+    br_init_attrlist(&alist);
 
-    // Caller-owned scratch buffer (reused across directories — no per-call malloc).
     char *buf = (char *)readbuf;
-
+    const char *buf_end = buf + readbuf_len;
     int total = 0;
 
     while (total < maxEntries) {
@@ -70,106 +180,13 @@ int br_scan_directory(const char *path, BREntry *out, int maxEntries,
 
         const char *ptr = buf;
         for (int i = 0; i < count && total < maxEntries; i++) {
-            const char *recstart = ptr;
-            uint32_t reclen = r32(ptr);
-
-            // Bounds-validate the record before reading any of its fields:
-            // a malformed/short record could otherwise read past the buffer, and
-            // reclen == 0 would loop forever on `ptr = recstart + reclen`.
-            if (reclen < 24 || recstart + reclen > buf + readbuf_len) break;
-
-            // Record layout:
-            //  [0]  uint32_t length
-            //  [4]  attribute_set_t returned = { commonattr, volattr, dirattr, fileattr, forkattr } (5 × uint32 = 20 bytes)
-            //  [24] attributes in bitmap order (4-byte aligned per HFS/APFS ABI)
-            uint32_t ret_common = r32(ptr + 4);
-            uint32_t ret_file   = r32(ptr + 16); // fileattr word of attribute_set_t
-
-            const char *field = ptr + 24; // first attribute data
-
             BREntry e;
-            memset(&e, 0, sizeof(e));
-
-            // ATTR_CMN_NAME: attrreference_t = { int32 offset, uint32 length } = 8 bytes
-            // The name data is at field + offset (relative to the attrreference_t itself)
-            if (ret_common & ATTR_CMN_NAME) {
-                int32_t  nameoff = ri32(field);
-                uint32_t namelen = r32(field + 4);   // includes NUL
-                const char *namedata = field + nameoff;
-                // Clamp overlong names instead of dropping them — dropping the name
-                // would silently discard the whole subtree rooted at this entry.
-                uint32_t copylen = (namelen > 1) ? namelen - 1 : 0;
-                if (copylen > sizeof(e.name) - 1) copylen = sizeof(e.name) - 1;
-                // Validate the name reference lies fully within the buffer; on any
-                // violation leave the name empty (the record is then skipped below).
-                if (copylen > 0 &&
-                    nameoff >= 0 &&
-                    namedata >= buf && namedata < buf + readbuf_len &&
-                    namedata + copylen <= buf + readbuf_len) {
-                    memcpy(e.name, namedata, copylen);
-                    e.name[copylen] = '\0';
-                }
-                field += 8;
+            int reclen = br_parse_record(ptr, buf_end, buf, &e);
+            if (reclen <= 0) break;
+            if (!br_should_skip_name(e.name)) {
+                out[total++] = e;
             }
-
-            // ATTR_CMN_DEVID: dev_t (4 bytes)
-            if (ret_common & ATTR_CMN_DEVID) {
-                e.devid = r32(field);
-                field += 4;
-            }
-
-            // ATTR_CMN_OBJTYPE: uint32_t
-            if (ret_common & ATTR_CMN_OBJTYPE) {
-                e.type = r32(field);
-                field += 4;
-            }
-
-            // ATTR_CMN_MODTIME: struct timespec (tv_sec int64 + tv_nsec, 16 bytes).
-            // Bit 0x400 sorts between OBJTYPE (0x8) and FLAGS (0x40000). We keep the
-            // seconds only — it's the directory's content version for incremental
-            // re-scan (changes when entries are added/removed/renamed).
-            if (ret_common & ATTR_CMN_MODTIME) {
-                int64_t sec  = ri64(field);
-                int64_t nsec = ri64(field + 8);
-                e.mod_time = sec * 1000000000LL + nsec;  // nanoseconds, for exact change detection
-                field += 16;
-            }
-
-            // ATTR_CMN_FLAGS: uint32_t (st_flags, e.g. SF_DATALESS for online-only
-            // cloud items). Parsed in ascending-bit order: after MODTIME (0x400),
-            // before FILEID (0x2000000).
-            if (ret_common & ATTR_CMN_FLAGS) {
-                e.flags = r32(field);
-                field += 4;
-            }
-
-            // ATTR_CMN_FILEID: uint64_t (8 bytes, but only 4-byte aligned in the buffer)
-            if (ret_common & ATTR_CMN_FILEID) {
-                e.inode = r64(field);
-                field += 8;
-            }
-
-            // ATTR_FILE_LINKCOUNT: uint32_t (file attr section; not present for dirs)
-            if (ret_file & ATTR_FILE_LINKCOUNT) {
-                e.nlink = r32(field);
-                field += 4;
-            }
-
-            // ATTR_FILE_ALLOCSIZE: int64_t
-            if (ret_file & ATTR_FILE_ALLOCSIZE) {
-                e.alloc_size = ri64(field);
-            }
-
-            // Skip . and .. and unnamed entries
-            if (e.name[0] == '\0') { ptr = recstart + reclen; continue; }
-            if (e.name[0] == '.' &&
-                (e.name[1] == '\0' || (e.name[1] == '.' && e.name[2] == '\0'))) {
-                ptr = recstart + reclen;
-                continue;
-            }
-
-            out[total++] = e;
-            ptr = recstart + reclen;
+            ptr += reclen;
         }
     }
 
@@ -177,4 +194,114 @@ int br_scan_directory(const char *path, BREntry *out, int maxEntries,
     close(fd);
     if (br_timing_enabled) br_close_ns += br_now_ns() - _c0;
     return total;
+}
+
+int br_scan_directory_all(const char *path,
+                          BREntry *initial_entries, int initial_cap,
+                          void *readbuf, int readbuf_len,
+                          BRDirBuffer *out_buf) {
+    if (!readbuf || readbuf_len <= 0 || !out_buf) return -1;
+    out_buf->entries = initial_entries;
+    out_buf->count = 0;
+    out_buf->capacity = initial_cap;
+    out_buf->heap_allocated = 0;
+
+    uint64_t _t0 = br_timing_enabled ? br_now_ns() : 0;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (br_timing_enabled) br_open_ns += br_now_ns() - _t0;
+    if (fd < 0) return -1;
+
+    struct attrlist alist;
+    br_init_attrlist(&alist);
+
+    char *buf = (char *)readbuf;
+    const char *buf_end = buf + readbuf_len;
+    int error = 0;
+
+    for (;;) {
+        uint64_t _b0 = br_timing_enabled ? br_now_ns() : 0;
+        int count = getattrlistbulk(fd, &alist, buf, (size_t)readbuf_len, 0);
+        if (br_timing_enabled) br_bulk_ns += br_now_ns() - _b0;
+        if (count < 0) {
+            if (out_buf->count == 0) error = 1;
+            break;
+        }
+        if (count == 0) break;
+
+        if (!br_ensure_capacity(out_buf, out_buf->count + count)) {
+            error = 1;
+            break;
+        }
+
+        const char *ptr = buf;
+        for (int i = 0; i < count; i++) {
+            BREntry *dst = &out_buf->entries[out_buf->count];
+            int reclen = br_parse_record(ptr, buf_end, buf, dst);
+            if (reclen <= 0) break;
+            if (!br_should_skip_name(dst->name)) {
+                out_buf->count++;
+            }
+            ptr += reclen;
+        }
+    }
+
+    uint64_t _c0 = br_timing_enabled ? br_now_ns() : 0;
+    close(fd);
+    if (br_timing_enabled) br_close_ns += br_now_ns() - _c0;
+
+    if (error) {
+        br_free_dir_buffer(out_buf);
+        return -1;
+    }
+    return out_buf->count;
+}
+
+int br_scan_directory_fallback(const char *path,
+                               BREntry *initial_entries, int initial_cap,
+                               BRDirBuffer *out_buf) {
+    if (!out_buf) return -1;
+    out_buf->entries = initial_entries;
+    out_buf->count = 0;
+    out_buf->capacity = initial_cap;
+    out_buf->heap_allocated = 0;
+
+    DIR *dir = opendir(path);
+    if (!dir) return -1;
+    int dfd = dirfd(dir);
+
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (br_should_skip_name(ent->d_name)) continue;
+
+        struct stat sb;
+        if (fstatat(dfd, ent->d_name, &sb, AT_SYMLINK_NOFOLLOW) != 0) continue;
+
+        if (!br_ensure_capacity(out_buf, out_buf->count + 1)) {
+            closedir(dir);
+            br_free_dir_buffer(out_buf);
+            return -1;
+        }
+
+        BREntry *dst = &out_buf->entries[out_buf->count++];
+        size_t len = strlen(ent->d_name);
+        if (len > sizeof(dst->name) - 1) len = sizeof(dst->name) - 1;
+        memcpy(dst->name, ent->d_name, len);
+        dst->name[len] = '\0';
+
+        mode_t mode = sb.st_mode & S_IFMT;
+        if (mode == S_IFLNK)      dst->type = BR_TYPE_LNK;
+        else if (mode == S_IFDIR) dst->type = BR_TYPE_DIR;
+        else if (mode == S_IFREG) dst->type = BR_TYPE_REG;
+        else                      dst->type = 0;
+
+        dst->inode      = (uint64_t)sb.st_ino;
+        dst->devid      = (uint32_t)sb.st_dev;
+        dst->nlink      = (uint32_t)sb.st_nlink;
+        dst->alloc_size = (int64_t)sb.st_blocks * 512;
+        dst->flags      = sb.st_flags;
+        dst->mod_time   = (int64_t)sb.st_mtimespec.tv_sec * 1000000000LL + (int64_t)sb.st_mtimespec.tv_nsec;
+    }
+
+    closedir(dir);
+    return out_buf->count;
 }

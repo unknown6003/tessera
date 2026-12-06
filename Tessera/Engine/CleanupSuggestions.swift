@@ -146,6 +146,9 @@ enum CleanupClassifier {
     /// matched directory is taken as a whole unit and not descended, so nested
     /// matches are subsumed — mirroring the collector's supersede rule.
     static func classify(root: FileNode) -> CleanupReport {
+        if let arena = root.arena {
+            return classifyArena(arena, rootIndex: root.arenaIndex, rootLowerPath: root.url.path.lowercased())
+        }
         var matches: [(CleanupCategory, FileNode)] = []
         // Only directories carry a path and go through the rule sweep; files (the
         // large majority of nodes) only ever match the installer name-suffix rule,
@@ -170,6 +173,37 @@ enum CleanupClassifier {
                 continue // whole subtree is the unit; don't descend
             }
             consider(node.children, parentLowerPath: lowerPath)
+        }
+        return CleanupReport(matches: matches)
+    }
+
+    private static func classifyArena(_ arena: TreeArena, rootIndex: Int32, rootLowerPath: String) -> CleanupReport {
+        var matches: [(CleanupCategory, FileNode)] = []
+        var stack: [(idx: Int32, lowerPath: String)] = []
+
+        func consider(_ parentIdx: Int32, parentLowerPath: String) {
+            var c = arena.firstChildIdx(at: parentIdx)
+            while c >= 0 {
+                if !arena.isDeleted(at: c), !arena.isSynthetic(at: c) {
+                    if arena.isDirectory(at: c) {
+                        let lname = arena.name(at: c).lowercased()
+                        stack.append((c, parentLowerPath + "/" + lname))
+                    } else if arena.hasInstallerExtension(at: c) {
+                        matches.append((CleanupCatalog.installers, arena.node(at: c)))
+                    }
+                }
+                c = arena.nextSiblingIdx(at: c)
+            }
+        }
+
+        consider(rootIndex, parentLowerPath: rootLowerPath)
+        while let (idx, lowerPath) = stack.popLast() {
+            let lname = arena.name(at: idx).lowercased()
+            if let category = rules.first(where: { $0.matches(lname, lowerPath) })?.category {
+                matches.append((category, arena.node(at: idx)))
+                continue
+            }
+            consider(idx, parentLowerPath: lowerPath)
         }
         return CleanupReport(matches: matches)
     }

@@ -88,8 +88,59 @@ enum FileSearch {
                      filter: Filter,
                      nowEpochSeconds: Int64 = Int64(Date().timeIntervalSince1970),
                      limit: Int = resultCap) -> [FileNode] {
-        find(files: collectFiles(root: root), filter: filter,
-             nowEpochSeconds: nowEpochSeconds, limit: limit)
+        if let arena = root.arena {
+            return findInArena(arena, rootIndex: root.arenaIndex, filter: filter,
+                               nowEpochSeconds: nowEpochSeconds, limit: limit)
+        }
+        return find(files: collectFiles(root: root), filter: filter,
+                    nowEpochSeconds: nowEpochSeconds, limit: limit)
+    }
+
+    private static func findInArena(_ arena: TreeArena, rootIndex: Int32,
+                                    filter: Filter, nowEpochSeconds: Int64, limit: Int) -> [FileNode] {
+        guard !filter.isTrivial else { return [] }
+        let cutoffNanos: Int64? = filter.maxAgeDays.map { days in
+            (nowEpochSeconds - Int64(days) * 86_400) * 1_000_000_000
+        }
+        let needsPath = !filter.pathContains.isEmpty
+
+        var matches: [(idx: Int32, size: Int64)] = []
+        var stack: [Int32] = [rootIndex]
+        while let idx = stack.popLast() {
+            var c = arena.firstChildIdx(at: idx)
+            while c >= 0 {
+                if !arena.isDeleted(at: c), !arena.isSynthetic(at: c) {
+                    if arena.isDirectory(at: c) && arena.kind(at: c) != .package {
+                        stack.append(c)
+                    } else {
+                        let sz = arena.size(at: c)
+                        if let minSize = filter.minSizeBytes, sz < minSize { c = arena.nextSiblingIdx(at: c); continue }
+                        if let maxSize = filter.maxSizeBytes, sz > maxSize { c = arena.nextSiblingIdx(at: c); continue }
+                        if let cutoffNanos {
+                            let mt = arena.modTime(at: c)
+                            if mt == 0 || mt > cutoffNanos { c = arena.nextSiblingIdx(at: c); continue }
+                        }
+                        if let kindFilter = filter.kind {
+                            let k = arena.kind(at: c) == .package ? FileKind.app : FileKind.classify(filename: arena.name(at: c))
+                            if k != kindFilter { c = arena.nextSiblingIdx(at: c); continue }
+                        }
+                        if !filter.nameContains.isEmpty {
+                            let name = arena.name(at: c).lowercased()
+                            if !filter.nameContains.allSatisfy({ name.contains($0) }) { c = arena.nextSiblingIdx(at: c); continue }
+                        }
+                        if needsPath {
+                            let path = arena.path(at: c).lowercased()
+                            if !filter.pathContains.contains(where: { path.contains($0) }) { c = arena.nextSiblingIdx(at: c); continue }
+                        }
+                        matches.append((c, sz))
+                    }
+                }
+                c = arena.nextSiblingIdx(at: c)
+            }
+        }
+        matches.sort { $0.size > $1.size }
+        if matches.count > limit { matches.removeLast(matches.count - limit) }
+        return matches.map { arena.node(at: $0.idx) }
     }
 
     /// Filter a pre-collected, snapshot list of candidate files. Runs no tree

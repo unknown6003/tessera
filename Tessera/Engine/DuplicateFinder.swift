@@ -58,6 +58,24 @@ enum DuplicateFinder {
     /// — closing the data race where the main actor could mutate `children` (via the
     /// collector delete flow) while a background pass traversed the same arrays.
     static func collectFiles(root: FileNode, minSize: Int64 = defaultMinSize) -> [FileNode] {
+        if let arena = root.arena {
+            var files: [FileNode] = []
+            var stack: [Int32] = [root.arenaIndex]
+            while let idx = stack.popLast() {
+                var c = arena.firstChildIdx(at: idx)
+                while c >= 0 {
+                    if !arena.isDeleted(at: c), !arena.isSynthetic(at: c) {
+                        if arena.isDirectory(at: c) {
+                            stack.append(c)
+                        } else if arena.size(at: c) >= minSize {
+                            files.append(arena.node(at: c))
+                        }
+                    }
+                    c = arena.nextSiblingIdx(at: c)
+                }
+            }
+            return files
+        }
         var files: [FileNode] = []
         var stack = root.children
         while let node = stack.popLast() {

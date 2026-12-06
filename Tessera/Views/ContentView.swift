@@ -434,8 +434,6 @@ private struct ScanningView: View {
                 if let fraction = vm.progress.fraction {
                     Text("\(Int(fraction * 100))%")
                         .font(.system(.largeTitle, design: .rounded).weight(.medium).monospacedDigit())
-                        .contentTransition(.numericText())
-                        .animation(.smooth, value: fraction)
                 }
             }
 
@@ -444,7 +442,7 @@ private struct ScanningView: View {
                 counter(value: Theme.format(vm.progress.bytesFound), label: "Found")
             }
 
-            Text(vm.progress.currentPath)
+            Text(vm.progress.shortCurrentPath)
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -465,8 +463,6 @@ private struct ScanningView: View {
         VStack(spacing: 2) {
             Text(value)
                 .font(.title3.weight(.semibold).monospacedDigit())
-                .contentTransition(.numericText())
-                .animation(.smooth, value: value)
             Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)

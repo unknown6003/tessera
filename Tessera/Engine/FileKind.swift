@@ -61,7 +61,15 @@ enum FileKind: String, CaseIterable, Sendable, Identifiable {
     /// extension table; everything else is keyed off the filename's extension.
     static func classify(node: FileNode) -> FileKind {
         if node.kind == .package { return .app }
-        return classify(extension: (node.name as NSString).pathExtension)
+        return classify(filename: node.name)
+    }
+
+    static func classify(filename: String) -> FileKind {
+        let utf8 = filename.utf8
+        guard let dot = utf8.lastIndex(of: UInt8(ascii: ".")) else { return .other }
+        let afterDot = utf8.index(after: dot)
+        guard afterDot < utf8.endIndex else { return .other }
+        return classify(extension: String(decoding: utf8[afterDot...], as: UTF8.self))
     }
 
     // MARK: Aggregation
@@ -69,17 +77,34 @@ enum FileKind: String, CaseIterable, Sendable, Identifiable {
     /// One regular file's contribution to a kind breakdown.
     struct Tally: Sendable { var bytes: Int64 = 0; var count: Int = 0 }
 
-    /// Walk the tree (regular files only, skipping synthetic nodes) and aggregate
-    /// allocated bytes + count by kind. Directories are descended but never
-    /// themselves counted, except packages, which are taken as a single `.app`
-    /// unit (their contents are not double-counted underneath). Sorted by bytes
-    /// descending; empty kinds are omitted.
     static func breakdown(root: FileNode) -> [(kind: FileKind, bytes: Int64, count: Int)] {
         var tallies: [FileKind: Tally] = [:]
 
         func add(_ kind: FileKind, bytes: Int64) {
             tallies[kind, default: Tally()].bytes += bytes
             tallies[kind, default: Tally()].count += 1
+        }
+
+        if let arena = root.arena {
+            var stack: [Int32] = [root.arenaIndex]
+            while let idx = stack.popLast() {
+                var c = arena.firstChildIdx(at: idx)
+                while c >= 0 {
+                    if !arena.isDeleted(at: c), !arena.isSynthetic(at: c) {
+                        if arena.kind(at: c) == .package {
+                            add(.app, bytes: arena.size(at: c))
+                        } else if arena.isDirectory(at: c) {
+                            stack.append(c)
+                        } else {
+                            add(classify(filename: arena.name(at: c)), bytes: arena.size(at: c))
+                        }
+                    }
+                    c = arena.nextSiblingIdx(at: c)
+                }
+            }
+            return tallies
+                .map { (kind: $0.key, bytes: $0.value.bytes, count: $0.value.count) }
+                .sorted { $0.bytes > $1.bytes }
         }
 
         // Iterative pre-order walk to avoid deep recursion on large trees.
@@ -105,6 +130,27 @@ enum FileKind: String, CaseIterable, Sendable, Identifiable {
     /// The largest `limit` regular files of this kind in the tree, bytes-descending.
     /// Packages count as `.app` and are not descended; synthetic nodes are skipped.
     static func largestFiles(of kind: FileKind, in root: FileNode, limit: Int) -> [FileNode] {
+        if let arena = root.arena {
+            var matches: [(idx: Int32, size: Int64)] = []
+            var stack: [Int32] = [root.arenaIndex]
+            while let idx = stack.popLast() {
+                var c = arena.firstChildIdx(at: idx)
+                while c >= 0 {
+                    if !arena.isDeleted(at: c), !arena.isSynthetic(at: c) {
+                        if arena.kind(at: c) == .package {
+                            if kind == .app { matches.append((c, arena.size(at: c))) }
+                        } else if arena.isDirectory(at: c) {
+                            stack.append(c)
+                        } else if classify(filename: arena.name(at: c)) == kind {
+                            matches.append((c, arena.size(at: c)))
+                        }
+                    }
+                    c = arena.nextSiblingIdx(at: c)
+                }
+            }
+            return matches.sorted { $0.size > $1.size }.prefix(limit).map { arena.node(at: $0.idx) }
+        }
+
         var matches: [FileNode] = []
         var stack: [FileNode] = [root]
         while let node = stack.popLast() {
