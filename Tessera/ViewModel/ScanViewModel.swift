@@ -56,17 +56,17 @@ final class ScanViewModel: ObservableObject {
     @Published var cleanupReport: CleanupReport?
     /// Duplicate finder (standard detection + premium AI triage).
     @Published var duplicateGroups: [DuplicateGroup] = []
-    @Published var isFindingDuplicates = false
+    @Published var isFindingDuplicates = false { didSet { updateUserWorkActivity() } }
     @Published var didRunDuplicates = false
     @Published var duplicateProgress = DuplicateProgress()
-    @Published var isScanning = false
+    @Published var isScanning = false { didSet { updateUserWorkActivity() } }
     var hasRescueResultsForSelectedSource: Bool {
         guard rootNode != nil, cleanupReport != nil, let plan = rescuePlan,
               let source = selectedSourceURL, let scannedURL,
               source.standardizedFileURL.path == scannedURL.standardizedFileURL.path else { return false }
         return plan.sourcePath == source.standardizedFileURL.path
     }
-    @Published private(set) var isDeleting = false
+    @Published private(set) var isDeleting = false { didSet { updateUserWorkActivity() } }
     @Published private(set) var isReadingTree = false
     private var treeReaders = 0
     @Published private(set) var deletionProgress = 0
@@ -165,6 +165,9 @@ final class ScanViewModel: ObservableObject {
 
     private let defaults: UserDefaults
     private let makeTrashOperation: () -> TrashOperation
+    /// Held while the user's own scan, duplicate search or removal runs, so a
+    /// Tessera with no window on screen keeps its main thread at user priority.
+    let userWorkPriority = UserWorkPriority()
 
     init(defaults: UserDefaults = .standard,
          makeTrashOperation: @escaping () -> TrashOperation = { TrashOperation() }) {
@@ -179,6 +182,10 @@ final class ScanViewModel: ObservableObject {
         } catch {
             lastRescueError = "The saved rescue case could not be read. Scan again to start a new case."
         }
+    }
+
+    private func updateUserWorkActivity() {
+        userWorkPriority.update(busy: isScanning || isFindingDuplicates || isDeleting)
     }
 
     // MARK: - Computed

@@ -53,4 +53,47 @@ struct ScanFlowTests {
         #expect(vm.collector.map(\.id) == [file.id])
         #expect(vm.scanStatus == "Scan stopped. Showing previous results.")
     }
+
+    @Test("A scan keeps the main thread out of the off-screen QoS cap until it ends")
+    func scanHoldsUserPriority() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tessera-flow-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data([1, 2]).write(to: root.appendingPathComponent("sample"))
+        let suite = TestPreferenceDomain.prefix + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let vm = ScanViewModel(defaults: defaults)
+        #expect(!vm.userWorkPriority.isHeld)
+        vm.startScan(volumeURL: root)
+        #expect(vm.userWorkPriority.isHeld)
+        let deadline = ContinuousClock.now + .seconds(15)
+        while vm.isScanning, .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!vm.isScanning)
+        #expect(!vm.userWorkPriority.isHeld)
+        vm.startScan(volumeURL: root)
+        vm.cancelScan()
+        #expect(!vm.userWorkPriority.isHeld)
+    }
+
+    @Test("Off-screen user work declares the default app role; a visible app keeps its role")
+    func userWorkLiftsOffScreenRole() {
+        var declared: [task_role_t] = []
+        // macOS caps every thread of a TASK_NONUI_APPLICATION at legacy QoS.
+        // Under heavy host load that cap stalled the main thread for seconds.
+        let offScreen = UserWorkPriority(readRole: { TASK_NONUI_APPLICATION }, declareRole: { declared.append($0) })
+        offScreen.update(busy: true)
+        offScreen.update(busy: true)
+        #expect(offScreen.isHeld)
+        #expect(declared == [TASK_DEFAULT_APPLICATION])
+        offScreen.update(busy: false)
+        #expect(!offScreen.isHeld)
+
+        declared = []
+        let visible = UserWorkPriority(readRole: { TASK_FOREGROUND_APPLICATION }, declareRole: { declared.append($0) })
+        visible.update(busy: true)
+        #expect(visible.isHeld)
+        #expect(declared.isEmpty)
+        visible.update(busy: false)
+    }
 }
