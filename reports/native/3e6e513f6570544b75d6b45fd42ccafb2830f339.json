@@ -1,0 +1,35 @@
+{
+  "report": {
+    "revision": "3e6e513f6570544b75d6b45fd42ccafb2830f339",
+    "lane": "native",
+    "policy": "1119c5277f5130bc0fa1bd4f7b540b5464ef51b4eb1e93fb7ddb8640bb4befc0",
+    "startedAt": 1796917171.097177,
+    "host": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+    "steps": [
+      {
+        "name": "release-policy",
+        "result": "success",
+        "durationSeconds": 0.097
+      },
+      {
+        "name": "tool-regressions",
+        "result": "success",
+        "durationSeconds": 14.601
+      },
+      {
+        "name": "xcodegen",
+        "result": "success",
+        "durationSeconds": 0.085
+      },
+      {
+        "name": "debug-tests",
+        "result": "failure",
+        "durationSeconds": 2.538
+      }
+    ],
+    "result": "failure",
+    "failure": "RuntimeError",
+    "finishedAt": 1796917188.4330041
+  },
+  "signature": "3843dbff8c3f36e9c0c8255a0806542def7de722a585e65a82f17debd875b12a"
+}
