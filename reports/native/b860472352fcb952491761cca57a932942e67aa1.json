@@ -1,0 +1,82 @@
+{
+  "report": {
+    "revision": "b860472352fcb952491761cca57a932942e67aa1",
+    "lane": "native",
+    "policy": "1119c5277f5130bc0fa1bd4f7b540b5464ef51b4eb1e93fb7ddb8640bb4befc0",
+    "startedAt": 1796925429.923203,
+    "host": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+    "steps": [
+      {
+        "name": "release-policy",
+        "result": "success",
+        "durationSeconds": 0.083
+      },
+      {
+        "name": "tool-regressions",
+        "result": "success",
+        "durationSeconds": 16.575
+      },
+      {
+        "name": "xcodegen",
+        "result": "success",
+        "durationSeconds": 0.173
+      },
+      {
+        "name": "debug-tests",
+        "result": "success",
+        "durationSeconds": 157.732
+      },
+      {
+        "name": "test-summary",
+        "result": "success",
+        "durationSeconds": 0.83
+      },
+      {
+        "name": "release-build",
+        "result": "success",
+        "durationSeconds": 72.922
+      },
+      {
+        "name": "scanner",
+        "result": "success",
+        "durationSeconds": 1.907
+      },
+      {
+        "name": "rescan",
+        "result": "success",
+        "durationSeconds": 0.709
+      },
+      {
+        "name": "hardware",
+        "result": "success",
+        "durationSeconds": 0.008
+      },
+      {
+        "name": "memory",
+        "result": "success",
+        "durationSeconds": 0.012
+      },
+      {
+        "name": "full-pipeline-400",
+        "result": "success",
+        "durationSeconds": 220.311
+      },
+      {
+        "name": "performance-goals",
+        "result": "success",
+        "durationSeconds": 0.117
+      }
+    ],
+    "result": "failure",
+    "tests": {
+      "totalTestCount": 165,
+      "passedTests": 165,
+      "failedTests": 0,
+      "skippedTests": 0
+    },
+    "binarySHA256": "ae69f9f59b6fbee316e0311a6188d10ae5627a100c6f0d1b677b21886be254bf",
+    "failure": "ValueError",
+    "finishedAt": 1796925941.8951309
+  },
+  "signature": "9352e4f71108a9c7b1ac210684bfacf10b447c2e9f8e793e570b5c08dcaa484b"
+}
