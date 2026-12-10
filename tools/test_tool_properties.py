@@ -363,7 +363,9 @@ class BrandGeometryTests(unittest.TestCase):
         result = subprocess.run([node, "--test", str(ROOT / "tools/brand-properties.mjs")], capture_output=True, text=True,
                                 timeout=120, cwd=str(ROOT))
         self.assertEqual(result.returncode, 0, result.stdout[-2000:] + result.stderr[-2000:])
-        self.assertRegex(result.stdout, r"# fail 0")
+        # Node picks the reporter by version: TAP ("# fail 0") before v23, spec ("ℹ fail 0") from v23.
+        self.assertRegex(result.stdout, r"(?m)^[#ℹ] pass [1-9]")
+        self.assertRegex(result.stdout, r"(?m)^[#ℹ] fail 0$")
 
 
 if __name__ == "__main__":
