@@ -3,33 +3,80 @@
     "revision": "3e6e513f6570544b75d6b45fd42ccafb2830f339",
     "lane": "native",
     "policy": "1119c5277f5130bc0fa1bd4f7b540b5464ef51b4eb1e93fb7ddb8640bb4befc0",
-    "startedAt": 1796917171.097177,
+    "startedAt": 1796917299.876121,
     "host": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
     "steps": [
       {
         "name": "release-policy",
         "result": "success",
-        "durationSeconds": 0.097
+        "durationSeconds": 0.092
       },
       {
         "name": "tool-regressions",
         "result": "success",
-        "durationSeconds": 14.601
+        "durationSeconds": 15.523
       },
       {
         "name": "xcodegen",
         "result": "success",
-        "durationSeconds": 0.085
+        "durationSeconds": 0.068
       },
       {
         "name": "debug-tests",
-        "result": "failure",
-        "durationSeconds": 2.538
+        "result": "success",
+        "durationSeconds": 206.731
+      },
+      {
+        "name": "test-summary",
+        "result": "success",
+        "durationSeconds": 0.501
+      },
+      {
+        "name": "release-build",
+        "result": "success",
+        "durationSeconds": 80.486
+      },
+      {
+        "name": "scanner",
+        "result": "success",
+        "durationSeconds": 2.888
+      },
+      {
+        "name": "rescan",
+        "result": "success",
+        "durationSeconds": 1.178
+      },
+      {
+        "name": "hardware",
+        "result": "success",
+        "durationSeconds": 0.006
+      },
+      {
+        "name": "memory",
+        "result": "success",
+        "durationSeconds": 0.012
+      },
+      {
+        "name": "full-pipeline-400",
+        "result": "success",
+        "durationSeconds": 305.122
+      },
+      {
+        "name": "performance-goals",
+        "result": "success",
+        "durationSeconds": 0.099
       }
     ],
     "result": "failure",
-    "failure": "RuntimeError",
-    "finishedAt": 1796917188.4330041
+    "tests": {
+      "totalTestCount": 163,
+      "passedTests": 163,
+      "failedTests": 0,
+      "skippedTests": 0
+    },
+    "binarySHA256": "aa8be59b76c18d2a3493d0cce417193a675cdaad81495a45b1ea9a277d3623cb",
+    "failure": "ValueError",
+    "finishedAt": 1796917952.244357
   },
-  "signature": "3843dbff8c3f36e9c0c8255a0806542def7de722a585e65a82f17debd875b12a"
+  "signature": "fa4225de5ef7f0c012d3c4581cead9b6f40660dda0806dd8adc4ec4cfbee36ef"
 }
