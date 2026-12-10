@@ -1,0 +1,25 @@
+{
+  "report": {
+    "revision": "a7d8daf5ba28cc5ded43e7d5feff52bc38a7e65c",
+    "lane": "native",
+    "policy": "1119c5277f5130bc0fa1bd4f7b540b5464ef51b4eb1e93fb7ddb8640bb4befc0",
+    "startedAt": 1796907747.6540349,
+    "host": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+    "steps": [
+      {
+        "name": "release-policy",
+        "result": "success",
+        "durationSeconds": 0.119
+      },
+      {
+        "name": "tool-regressions",
+        "result": "failure",
+        "durationSeconds": 17.518
+      }
+    ],
+    "result": "failure",
+    "failure": "RuntimeError",
+    "finishedAt": 1796907765.319476
+  },
+  "signature": "d422d3370ecd600208d5ab70c4957a1b86900aa234179ede340de1ad0ee55780"
+}
