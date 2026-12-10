@@ -1,0 +1,172 @@
+{
+  "report": {
+    "revision": "967e3fb4df3d3a0e660d302b53af11f73a55400a",
+    "lane": "native",
+    "policy": "1119c5277f5130bc0fa1bd4f7b540b5464ef51b4eb1e93fb7ddb8640bb4befc0",
+    "startedAt": 1796924678.427109,
+    "host": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+    "steps": [
+      {
+        "name": "release-policy",
+        "result": "success",
+        "durationSeconds": 0.107
+      },
+      {
+        "name": "tool-regressions",
+        "result": "success",
+        "durationSeconds": 14.227
+      },
+      {
+        "name": "xcodegen",
+        "result": "success",
+        "durationSeconds": 0.135
+      },
+      {
+        "name": "debug-tests",
+        "result": "success",
+        "durationSeconds": 130.392
+      },
+      {
+        "name": "test-summary",
+        "result": "success",
+        "durationSeconds": 0.557
+      },
+      {
+        "name": "release-build",
+        "result": "success",
+        "durationSeconds": 67.978
+      },
+      {
+        "name": "scanner",
+        "result": "success",
+        "durationSeconds": 1.86
+      },
+      {
+        "name": "rescan",
+        "result": "success",
+        "durationSeconds": 0.656
+      },
+      {
+        "name": "hardware",
+        "result": "success",
+        "durationSeconds": 0.006
+      },
+      {
+        "name": "memory",
+        "result": "success",
+        "durationSeconds": 0.004
+      },
+      {
+        "name": "full-pipeline-400",
+        "result": "success",
+        "durationSeconds": 181.26
+      },
+      {
+        "name": "performance-goals",
+        "result": "success",
+        "durationSeconds": 0.276
+      }
+    ],
+    "result": "success",
+    "tests": {
+      "totalTestCount": 165,
+      "passedTests": 165,
+      "failedTests": 0,
+      "skippedTests": 0
+    },
+    "binarySHA256": "a1fe1a6290750768e346c079f1e2f4fcb4e4e12a5f185f1bbc4425d9ebe7518d",
+    "performance": {
+      "revision": "967e3fb4df3d3a0e660d302b53af11f73a55400a",
+      "method": "nearest rank; full pipeline plus 100 ms UI settle; slow and failed trials retained",
+      "scope": "Empirical p99 for these local fixture cohorts and this host. Population and other-device p99 are not established.",
+      "metadata": {
+        "hardware": "MacBookPro18,2",
+        "os": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+        "memoryBytes": 34359738368,
+        "runnerScheduling": {
+          "ProcessType": "Standard",
+          "Nice": 10,
+          "LowPriorityIO": true
+        },
+        "cacheState": "warm; fixtures created before measurement; mixed cohort scanned earlier",
+        "workload": [
+          {
+            "cohort": "mixed20k",
+            "files": 20000,
+            "directories": 251,
+            "trials": 100
+          },
+          {
+            "cohort": "wide100k",
+            "files": 100000,
+            "directories": 1,
+            "trials": 100
+          },
+          {
+            "cohort": "deep420",
+            "files": 420,
+            "directories": 421,
+            "trials": 100
+          },
+          {
+            "cohort": "unicode2k",
+            "files": 2000,
+            "directories": 1,
+            "trials": 100
+          }
+        ],
+        "xcode": "Xcode 27.2\nBuild version 27B52",
+        "loadAverage": [
+          21.916015625,
+          150.79443359375,
+          243.19921875
+        ]
+      },
+      "cohorts": {
+        "deep420": {
+          "samples": 100,
+          "empiricalP99MS": 420.956125,
+          "maxMS": 442.6265,
+          "over120Seconds": 0,
+          "failedOrPartial": 0,
+          "cloudRemoteOrUnknown": 0,
+          "longestHeartbeatMS": 228.642542,
+          "goalMetForThisCohort": true
+        },
+        "mixed20k": {
+          "samples": 100,
+          "empiricalP99MS": 429.014792,
+          "maxMS": 448.798959,
+          "over120Seconds": 0,
+          "failedOrPartial": 0,
+          "cloudRemoteOrUnknown": 0,
+          "longestHeartbeatMS": 294.274,
+          "goalMetForThisCohort": true
+        },
+        "unicode2k": {
+          "samples": 100,
+          "empiricalP99MS": 422.233709,
+          "maxMS": 429.125792,
+          "over120Seconds": 0,
+          "failedOrPartial": 0,
+          "cloudRemoteOrUnknown": 0,
+          "longestHeartbeatMS": 242.4005,
+          "goalMetForThisCohort": true
+        },
+        "wide100k": {
+          "samples": 100,
+          "empiricalP99MS": 774.796292,
+          "maxMS": 1088.006958,
+          "over120Seconds": 0,
+          "failedOrPartial": 0,
+          "cloudRemoteOrUnknown": 0,
+          "longestHeartbeatMS": 272.266292,
+          "goalMetForThisCohort": true
+        }
+      }
+    },
+    "baselineCompared": true,
+    "finishedAt": 1796925112.811261
+  },
+  "signature": "26fc759f92886d230a0ded2ddce78a09ea6b41a8c000828a638d2030408034ac"
+}
