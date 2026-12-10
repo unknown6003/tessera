@@ -1,0 +1,58 @@
+{
+  "report": {
+    "revision": "bd740b540fca182e0456d234a31ae255b270c292",
+    "lane": "web",
+    "policy": "1119c5277f5130bc0fa1bd4f7b540b5464ef51b4eb1e93fb7ddb8640bb4befc0",
+    "startedAt": 1796910000.4803607,
+    "host": "Linux-7.0.14-28-pve-x86_64-with-glibc2.41",
+    "steps": [
+      {
+        "name": "release-policy",
+        "result": "success",
+        "durationSeconds": 0.033
+      },
+      {
+        "name": "tool-regressions",
+        "result": "success",
+        "durationSeconds": 6.237
+      },
+      {
+        "name": "web-install",
+        "result": "success",
+        "durationSeconds": 2.241
+      },
+      {
+        "name": "web-check",
+        "result": "success",
+        "durationSeconds": 1.489
+      },
+      {
+        "name": "web-lint",
+        "result": "success",
+        "durationSeconds": 6.238
+      },
+      {
+        "name": "web-test",
+        "result": "success",
+        "durationSeconds": 4.356
+      },
+      {
+        "name": "web-build",
+        "result": "success",
+        "durationSeconds": 4.47
+      },
+      {
+        "name": "web-browser",
+        "result": "success",
+        "durationSeconds": 3.919
+      }
+    ],
+    "result": "success",
+    "assets": {
+      "js": 413215,
+      "css": 41210
+    },
+    "finishedAt": 1796910029.4664621
+  },
+  "signature": "f123ab35402f7c2b85f8d47f9904e93db51474e5d2ccb5b5c9c746f7f5fcb9ed"
+}
