@@ -105,7 +105,7 @@ map of your used space" and stays crisp at 16px — unlike the old two-ring,
 - **In the site:** `Sunburst.tsx` renders `brandMark` (header, footer).
 - **All raster icons** (favicon, PWA logos, `.ico`, macOS `.iconset`, app PNGs)
   are generated from that one source: `cd web && npm run icons`
-  (`scripts/gen-icons.mjs`). Outputs land in `icon/` and `web/public/`. See
+  (`web/scripts/gen-icons.mjs`). Outputs land in `icon/` and `web/public/`. See
   `icon/README.md`. Because every size comes from one vector, the icon is
   identical on macOS, Windows, and Linux.
 
