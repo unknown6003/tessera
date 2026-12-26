@@ -355,6 +355,36 @@ class RecipeAndEnvironmentTests(unittest.TestCase):
                 process.wait()
 
 
+class LocalXcodeHelperTests(unittest.TestCase):
+    def test_dry_run_uses_persistent_cache_paths_and_optional_jobs(self):
+        script = ROOT / "tools/xcode-local.sh"
+        env = os.environ.copy()
+        env["TESSERA_CACHE_DIR"] = "/tmp/tessera-test-cache"
+        env["TESSERA_XCODE_JOBS"] = "2"
+        env.pop("TESSERA_DERIVED_DATA", None)
+        env.pop("TESSERA_SPM_CACHE", None)
+        result = subprocess.run(
+            ["bash", str(script), "--dry-run", "build", "Release", "--", "-quiet"],
+            capture_output=True, text=True, timeout=30, cwd=str(ROOT), env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = result.stdout.splitlines()
+        self.assertEqual(args[0], "xcodebuild")
+        self.assertEqual(args[args.index("-derivedDataPath") + 1], "/tmp/tessera-test-cache/DerivedData")
+        self.assertEqual(args[args.index("-clonedSourcePackagesDirPath") + 1], "/tmp/tessera-test-cache/spm")
+        self.assertEqual(args[args.index("-configuration") + 1], "Release")
+        self.assertEqual(args[args.index("-jobs") + 1], "2")
+        self.assertIn("build", args)
+        self.assertEqual(args[-1], "-quiet")
+
+    def test_invalid_action_exits_nonzero(self):
+        result = subprocess.run(
+            ["bash", str(ROOT / "tools/xcode-local.sh"), "--dry-run", "deploy"],
+            capture_output=True, text=True, timeout=30, cwd=str(ROOT),
+        )
+        self.assertEqual(result.returncode, 2)
+
+
 class BrandGeometryTests(unittest.TestCase):
     def test_node_property_suite_passes(self):
         node = shutil.which("node")
