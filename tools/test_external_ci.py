@@ -232,7 +232,7 @@ with tempfile.TemporaryDirectory() as temporary:
                 if "xcresulttool" in command:
                     return '{"passedTests":90,"failedTests":0,"skippedTests":0}'
                 if "Release" in command:
-                    binary = output / "DerivedData/Build/Products/Release/Tessera.app/Contents/MacOS/Tessera"
+                    binary = root / "cache/DerivedData/Build/Products/Release/Tessera.app/Contents/MacOS/Tessera"
                     binary.parent.mkdir(parents=True)
                     binary.write_bytes(b"test binary")
                 return ""
@@ -248,7 +248,7 @@ with tempfile.TemporaryDirectory() as temporary:
                 report = execute(source, output, "native", "a" * 40, root / "cache")
             self.assertEqual(report["result"], "failure")
             self.assertFalse(fixture.exists())
-            self.assertFalse((output / "DerivedData").exists())
+            self.assertTrue((root / "cache/DerivedData").exists())
 
     def test_report_write_failure_does_not_skip_build_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
