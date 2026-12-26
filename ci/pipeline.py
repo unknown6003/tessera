@@ -30,46 +30,81 @@ def remove_tree(root):
             return
         try:
             identity = os.fstat(root_fd)
+            # Keep at most MAX_OPEN non-root directory descriptors open along
+            # the active path so deep trees stay near-linear under low NOFILE.
+            max_open = 8
+            # Each stack frame represents an ancestor on the active path:
+            # [name, fd_or_None, remaining_subdirs_or_None].
+            stack = [[None, root_fd, None]]
+            open_list = []
 
-            def directory(parts):
-                fd = os.dup(root_fd)
-                try:
-                    for part in parts:
-                        child = os.open(part, flags, dir_fd=fd)
-                        os.close(fd)
-                        fd = child
-                    return fd
-                except BaseException:
+            def close_fd(index):
+                fd = stack[index][1]
+                if fd is not None:
                     os.close(fd)
-                    raise
+                    stack[index][1] = None
+                    if index in open_list:
+                        open_list.remove(index)
 
-            pending = [((), False)]
-            while pending:
-                parts, visited = pending.pop()
-                fd = directory(parts)
-                try:
-                    if not visited:
+            def ensure_fd(index):
+                if stack[index][1] is not None:
+                    return stack[index][1]
+                base = index - 1
+                while base > 0 and stack[base][1] is None:
+                    base -= 1
+                cur = stack[base][1]
+                for depth in range(base + 1, index + 1):
+                    if len(open_list) >= max_open:
+                        # Evict the open ancestor with the smallest neighbor span
+                        # (never evicting cur at depth - 1) to keep checkpoints spread.
+                        victim = None
+                        best_span = None
+                        for pos, candidate in enumerate(open_list):
+                            if candidate == depth - 1:
+                                continue
+                            prev_idx = open_list[pos - 1] if pos > 0 else 0
+                            next_idx = open_list[pos + 1] if pos + 1 < len(open_list) else depth
+                            span = next_idx - prev_idx
+                            if best_span is None or span < best_span:
+                                best_span = span
+                                victim = candidate
+                        close_fd(victim)
+                    nxt = os.open(stack[depth][0], flags, dir_fd=cur)
+                    stack[depth][1] = nxt
+                    open_list.append(depth)
+                    cur = nxt
+                return stack[index][1]
+
+            try:
+                while stack:
+                    idx = len(stack) - 1
+                    name, _, subdirs = stack[idx]
+                    if subdirs is None:
+                        fd = ensure_fd(idx)
                         with os.scandir(fd) as entries:
-                            children = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
-                        pending.append((parts, True))
-                        for name, is_directory in children:
-                            if is_directory:
-                                pending.append((parts + (name,), False))
-                            else:
-                                os.unlink(name, dir_fd=fd)
-                    elif parts:
-                        ancestor = directory(parts[:-1])
-                        try:
-                            os.rmdir(parts[-1], dir_fd=ancestor)
-                        finally:
-                            os.close(ancestor)
-                    else:
+                            subdirs = []
+                            for entry in entries:
+                                if entry.is_dir(follow_symlinks=False):
+                                    subdirs.append(entry.name)
+                                else:
+                                    os.unlink(entry.name, dir_fd=fd)
+                        stack[idx][2] = subdirs
+                    if subdirs:
+                        stack.append([subdirs.pop(), None, None])
+                    elif idx == 0:
                         current = os.stat(root.name, dir_fd=parent_fd, follow_symlinks=False)
                         if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
                             raise ValueError("Owned cleanup root changed")
                         os.rmdir(root.name, dir_fd=parent_fd)
-                finally:
-                    os.close(fd)
+                        stack.pop()
+                    else:
+                        close_fd(idx)
+                        parent_dir_fd = ensure_fd(idx - 1)
+                        os.rmdir(name, dir_fd=parent_dir_fd)
+                        stack.pop()
+            finally:
+                for i in range(1, len(stack)):
+                    close_fd(i)
         finally:
             os.close(root_fd)
     finally:
@@ -159,7 +194,7 @@ def execute(source, output, lane, revision, cache, baseline=None):
             if platform.system() != "Darwin":
                 raise ValueError("Native CI requires macOS")
             step("xcodegen", ["xcodegen", "generate"])
-            derived = output / "DerivedData"
+            derived = cache / "DerivedData"
             common = ["xcodebuild", "-project", "Tessera.xcodeproj", "-scheme", "Tessera",
                       "-destination", "platform=macOS", "-derivedDataPath", str(derived),
                       "-clonedSourcePackagesDirPath", str(cache / "spm"),
