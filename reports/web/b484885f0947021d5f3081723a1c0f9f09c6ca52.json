@@ -1,0 +1,12 @@
+{
+  "report": {
+    "revision": "b484885f0947021d5f3081723a1c0f9f09c6ca52",
+    "lane": "web",
+    "policy": "1119c5277f5130bc0fa1bd4f7b540b5464ef51b4eb1e93fb7ddb8640bb4befc0",
+    "result": "failure",
+    "failure": "ValueError",
+    "steps": [],
+    "finishedAt": 1798254262.9181647
+  },
+  "signature": "95bcd738f155db6330a6f08a83897b15908494f986b8034c53620b1834d702fb"
+}
