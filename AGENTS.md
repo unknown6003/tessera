@@ -23,3 +23,7 @@ Keep automated tests and benchmark runs out of production analytics.
 
 Run pre-release CI on owned hardware, outside GitHub Actions. Both external
 lanes must qualify the exact clean commit before publication. See ci/README.md.
+
+For local macOS builds and tests across worktrees, use `tools/xcode-local.sh`
+(`build` or `test`) so SwiftPM packages and `DerivedData` are reused instead of
+rebuilt per worktree, and concurrent `xcodebuild` runs are serialized.
