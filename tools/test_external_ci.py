@@ -165,24 +165,45 @@ with tempfile.TemporaryDirectory() as temporary:
             if field == "deleted": pull["head"]["repo"] = None
             self.assertFalse(trusted_pull(pull))
 
+    def assert_process_gone(self, pid, timeout=1.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+            if time.monotonic() >= deadline:
+                self.fail(f"Descendant process {pid} survived cleanup")
+            time.sleep(0.01)
+
     def test_real_timeout_cannot_leave_a_child_running(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            child = "import time,pathlib; time.sleep(1); pathlib.Path('escaped').write_text('bad')"
-            leader = "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',sys.argv[1]]); time.sleep(5)"
+            child = "import time,pathlib; time.sleep(30); pathlib.Path('escaped').write_text('bad')"
+            leader = ("import pathlib,subprocess,sys,time;"
+                      "p=subprocess.Popen([sys.executable,'-c',sys.argv[1]]);"
+                      "pathlib.Path('child.pid').write_text(str(p.pid));"
+                      "time.sleep(30)")
             with self.assertRaises(RuntimeError):
-                run([sys.executable, "-c", leader, child], cwd=root, log=root / "deadline.log", timeout=0.1)
-            time.sleep(1.1)
+                run([sys.executable, "-c", leader, child], cwd=root, log=root / "deadline.log", timeout=0.3)
+            self.assertTrue((root / "child.pid").exists(), "Leader did not spawn child before timeout")
+            self.assert_process_gone(int((root / "child.pid").read_text()))
             self.assertFalse((root / "escaped").exists())
             self.assertFalse((root / "deadline.log.pid").exists())
 
     def test_successful_leader_also_stops_its_children(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            child = "import time,pathlib; time.sleep(1); pathlib.Path('escaped').write_text('bad')"
-            run([sys.executable, "-c", "import subprocess,sys; subprocess.Popen([sys.executable,'-c',sys.argv[1]])", child],
+            child = "import time,pathlib; time.sleep(30); pathlib.Path('escaped').write_text('bad')"
+            leader = ("import pathlib,subprocess,sys;"
+                      "p=subprocess.Popen([sys.executable,'-c',sys.argv[1]]);"
+                      "pathlib.Path('child.pid').write_text(str(p.pid))")
+            run([sys.executable, "-c", leader, child],
                 cwd=root, log=root / "finished.log", timeout=5)
-            time.sleep(1.1)
+            self.assertTrue((root / "child.pid").exists())
+            self.assert_process_gone(int((root / "child.pid").read_text()))
             self.assertFalse((root / "escaped").exists())
 
     def test_relative_p99_regression_is_not_silently_accepted(self):
