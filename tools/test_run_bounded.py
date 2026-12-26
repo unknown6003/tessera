@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 import tempfile
@@ -58,12 +59,24 @@ class BoundedCommandTests(unittest.TestCase):
     def test_successful_leader_cannot_leave_a_running_child(self):
         source = """import pathlib, subprocess, sys
 root = pathlib.Path(__file__).parent
-child = 'import pathlib,time; time.sleep(0.8); pathlib.Path(' + repr(str(root / 'escaped')) + ').touch()'
-subprocess.Popen([sys.executable, '-c', child])
+child = 'import pathlib,time; time.sleep(30); pathlib.Path(' + repr(str(root / 'escaped')) + ').touch()'
+proc = subprocess.Popen([sys.executable, '-c', child])
+(root / 'child.pid').write_text(str(proc.pid))
 """
         root, result = self.run_owned_command(source, 3)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        time.sleep(1)
+        pid = int((root / "child.pid").read_text())
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                pass
+            if time.monotonic() >= deadline:
+                self.fail(f"The child {pid} survived its owned command")
+            time.sleep(0.01)
         self.assertFalse((root / "escaped").exists(), "The child survived its owned command")
 
 

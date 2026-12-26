@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import tempfile
 import tarfile
 import unittest
@@ -309,15 +310,17 @@ class ReleasePackageTests(unittest.TestCase):
 class ArchiveReleaseTests(unittest.TestCase):
     """Real Git objects and an archive, with no project checkout or worktree."""
 
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="tessera-archive-test-")
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.source, self.output, self.bare = [self.root / name for name in ("source", "output", "objects.git")]
-        self.source.mkdir()
-        self.output.mkdir()
-        self.release = Release(self.source, self.output, b"x" * 32)
-        self.release.command("init-objects", ["git", "init", "--bare", self.bare], 10)
+    @classmethod
+    def setUpClass(cls):
+        cls._template_dir = tempfile.TemporaryDirectory(prefix="tessera-archive-template-")
+        root = Path(cls._template_dir.name)
+        cls._template_source = root / "source"
+        cls._template_bare = root / "objects.git"
+        output = root / "output"
+        cls._template_source.mkdir()
+        output.mkdir()
+        release = Release(cls._template_source, output, b"x" * 32)
+        release.command("init-objects", ["git", "init", "--bare", cls._template_bare], 10)
         imported = bytearray()
         files = [("ordinary.txt", b"owned contents\x00binary\n", "100644"),
                  ("release.sh", b"#!/bin/sh\nexit 0\n", "100755"),
@@ -329,13 +332,29 @@ class ArchiveReleaseTests(unittest.TestCase):
         for number, (name, _, mode) in enumerate(files, 1):
             imported.extend(f"M {mode} :{number} {json.dumps(name)}\n".encode())
         imported.extend(b"\ncommit refs/heads/other\ncommitter Synthetic <test@example.invalid> 2 +0000\ndata 6\nsecond\nfrom :10\nM 100644 inline ordinary.txt\ndata 7\nchanged\n\ndone\n")
-        self.release.command("import-objects", ["git", "--git-dir", self.bare, "fast-import", "--quiet"], 10, data=bytes(imported))
-        self.revision = self.release.command("fixture-revision", ["git", "--git-dir", self.bare, "rev-parse", "refs/heads/fixture"], 10).strip()
-        self.other = self.release.command("other-revision", ["git", "--git-dir", self.bare, "rev-parse", "refs/heads/other"], 10).strip()
-        archive = self.root / "source.tar"
-        self.release.command("fixture-archive", ["git", "--git-dir", self.bare, "archive", "--output", archive, self.revision], 10)
+        release.command("import-objects", ["git", "--git-dir", cls._template_bare, "fast-import", "--quiet"], 10, data=bytes(imported))
+        cls._revision = release.command("fixture-revision", ["git", "--git-dir", cls._template_bare, "rev-parse", "refs/heads/fixture"], 10).strip()
+        cls._other = release.command("other-revision", ["git", "--git-dir", cls._template_bare, "rev-parse", "refs/heads/other"], 10).strip()
+        archive = root / "source.tar"
+        release.command("fixture-archive", ["git", "--git-dir", cls._template_bare, "archive", "--output", archive, cls._revision], 10)
         with tarfile.open(archive) as stream:
-            stream.extractall(self.source, filter="data")
+            stream.extractall(cls._template_source, filter="data")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._template_dir.cleanup()
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="tessera-archive-test-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.source, self.output, self.bare = [self.root / name for name in ("source", "output", "objects.git")]
+        self.output.mkdir()
+        shutil.copytree(self._template_source, self.source, symlinks=True)
+        shutil.copytree(self._template_bare, self.bare, symlinks=True)
+        self.revision = self._revision
+        self.other = self._other
+        self.release = Release(self.source, self.output, b"x" * 32)
         self.release.git_dir, self.release.revision = self.bare, self.revision
 
     def test_exact_archive_accepts_git_blobs_modes_and_raw_names_without_repo_writes(self):
@@ -448,7 +467,6 @@ class ArchiveReleaseTests(unittest.TestCase):
         for other in self.source.iterdir():
             if other.is_file() and not other.is_symlink():
                 other.unlink()
-        import shutil
         shutil.rmtree(self.source / "nested")
         with self.assertRaisesRegex(ValueError, "escapes"):
             verify_archive(self.source, b"120000 blob " + blob + b"\tlink\0")
