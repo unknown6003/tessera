@@ -106,9 +106,10 @@ python3 tools/run_bounded.py --timeout 3900 --log /tmp/tessera-ci-manual.log -- 
 
 The revision must still be a trusted PR head or main. `--force` reruns that
 revision. Completed failures are not retried in an endless loop. Preserve the
-private job directory when diagnosing a failure. Generated DerivedData and
-fixture files are removed after the run; logs, signed reports and xcresults
-remain. Prune only completed owned job directories when retention is needed.
+private job directory when diagnosing a failure. Fixture files are removed
+after the run while `DerivedData` and SPM checkouts are reused in the runner
+cache; logs, signed reports and xcresults remain. Prune only completed owned
+job directories when retention is needed.
 
 Stop the Mac timer with `launchctl bootout gui/$(id -u)/com.abdwy.tessera-ci.native`.
 Stop Linux with `systemctl --user disable --now tessera-ci-web.timer`, then
